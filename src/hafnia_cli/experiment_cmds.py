@@ -1,9 +1,12 @@
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Callable, Dict, Iterator, Optional
 
 import click
+from rich.console import Console
 
 from hafnia import utils
+from hafnia.log import system_handler, user_handler
 from hafnia_cli.config import Config
 
 
@@ -29,6 +32,74 @@ def cmd_list_experiments(cfg: Config, limit: int, ordering: str, search: Optiona
 
     experiments = get_experiments(cfg=cfg, limit=limit, ordering=ordering, search=search)
     pretty_print_experiments(experiments)
+
+
+@contextmanager
+def logging_to_stderr() -> Iterator[None]:
+    """Keep stdout for the written file path only: user_logger's console writes to stdout by default."""
+    handlers = (user_handler, system_handler)
+    original_consoles = [handler.console for handler in handlers]
+    for handler in handlers:
+        handler.console = Console(stderr=True)
+    try:
+        yield
+    finally:
+        for handler, console in zip(handlers, original_consoles):
+            handler.console = console
+
+
+def run_download_command(download: Callable[[], Path]) -> None:
+    from urllib3.exceptions import HTTPError
+
+    try:
+        with logging_to_stderr():
+            path = download()
+    except (ValueError, HTTPError) as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(path)
+
+
+output_dir_option = click.option(
+    "-o",
+    "--output-dir",
+    type=click.Path(file_okay=False, path_type=Path),
+    default=Path("."),
+    show_default="current directory",
+    help="Directory to write into. Files go to <output-dir>/<experiment name>_<experiment id>/.",
+)
+format_option = click.option(
+    "--format",
+    "output_format",
+    type=click.Choice(["pretty", "jsonl"]),
+    default="pretty",
+    show_default=True,
+    help="pretty: indented JSON for humans. jsonl: one compact JSON object per line for scripts and agents.",
+)
+
+
+@experiment.command(name="download-model")
+@click.argument("experiment_id", type=str)
+@output_dir_option
+@click.pass_obj
+def cmd_download_model(cfg: Config, experiment_id: str, output_dir: Path) -> None:
+    """Download the trained model of a succeeded experiment. Prints the written file path."""
+    from hafnia.platform.experiment import download_experiment_model
+
+    run_download_command(lambda: download_experiment_model(experiment_id, output_dir=output_dir, cfg=cfg))
+
+
+@experiment.command(name="download-logs")
+@click.argument("experiment_id", type=str)
+@output_dir_option
+@format_option
+@click.pass_obj
+def cmd_download_logs(cfg: Config, experiment_id: str, output_dir: Path, output_format: str) -> None:
+    """Download all logs of an experiment, in any state. Prints the written file path."""
+    from hafnia.platform.experiment import download_experiment_logs
+
+    run_download_command(
+        lambda: download_experiment_logs(experiment_id, output_dir=output_dir, format=output_format, cfg=cfg)  # type: ignore[arg-type]
+    )
 
 
 @experiment.command(name="environments")
