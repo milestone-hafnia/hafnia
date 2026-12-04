@@ -102,6 +102,23 @@ def cmd_download_logs(cfg: Config, experiment_id: str, output_dir: Path, output_
     )
 
 
+@experiment.command(name="download-metrics")
+@click.argument("experiment_id", type=str)
+@output_dir_option
+@format_option
+@click.pass_obj
+def cmd_download_metrics(cfg: Config, experiment_id: str, output_dir: Path, output_format: str) -> None:
+    """Download run info, params and full metric history of an experiment. Prints the written file path.
+
+    Needs an API key with the Training service. Set HAFNIA_MLFLOW_URL for platforms the SDK does not know.
+    """
+    from hafnia.platform.mlflow import download_experiment_metrics
+
+    run_download_command(
+        lambda: download_experiment_metrics(experiment_id, output_dir=output_dir, format=output_format, cfg=cfg)  # type: ignore[arg-type]
+    )
+
+
 @experiment.command(name="environments")
 @click.pass_obj
 def cmd_view_environments(cfg: Config):

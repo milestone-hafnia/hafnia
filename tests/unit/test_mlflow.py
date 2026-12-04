@@ -1,0 +1,245 @@
+import json
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+from unittest.mock import MagicMock, patch
+from urllib.parse import parse_qs, urlparse
+
+import pytest
+
+from hafnia.platform import mlflow
+from hafnia_cli.config import Config
+
+EXP_ID = "5e454c0d-fdf1-4d1f-9732-771d7fecd28e"
+ORG_ID = "org-123"
+PLATFORM = "https://api.hafnia.milestonesys.com"
+MLFLOW = "https://mlflow.training.hafnia.milestonesys.com"
+API_KEY = "ApiKey client:secret"
+
+
+@pytest.fixture(autouse=True)
+def no_mlflow_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("HAFNIA_MLFLOW_URL", raising=False)
+
+
+@pytest.fixture
+def cfg() -> Config:
+    config = MagicMock(spec=Config)
+    config.api_key = API_KEY
+    config.platform_url = PLATFORM
+    config.get_platform_endpoint.return_value = f"{PLATFORM}/api/v1/experiments"
+    return config
+
+
+class FakeResponse:
+    def __init__(self, status: int, payload: Any) -> None:
+        self.status = status
+        self.data = json.dumps(payload).encode("utf-8")
+
+
+class FakeServers:
+    """Routes urllib3 requests of the platform, the experiment API and MLflow."""
+
+    def __init__(
+        self,
+        name: str = "baseline",
+        auth_status: int = 200,
+        mlflow_experiments: Optional[List[Dict]] = None,
+        runs: Optional[List[Dict]] = None,
+        history: Optional[Dict[str, List[List[Dict]]]] = None,
+        mlflow_status: int = 200,
+    ) -> None:
+        self.name = name
+        self.auth_status = auth_status
+        self.mlflow_experiments = [{"experiment_id": "7"}] if mlflow_experiments is None else mlflow_experiments
+        self.runs = runs if runs is not None else [make_run(["loss", "acc"])]
+        self.history = history or {}
+        self.mlflow_status = mlflow_status
+        self.requests: List[Dict[str, Any]] = []
+
+    def request(self, method: str, url: str, **kwargs: Any) -> FakeResponse:
+        headers = kwargs.get("headers") or {}
+        fields = kwargs.get("fields") or {}
+        body = json.loads(kwargs["body"]) if kwargs.get("body") else None
+        self.requests.append({"method": method, "url": url, "headers": headers, "fields": fields, "body": body})
+        path = urlparse(url).path
+        if path == "/training-authentication":
+            if self.auth_status != 200:
+                return FakeResponse(self.auth_status, {"detail": "no"})
+            return FakeResponse(200, {"user_id": "u", "organization_id": ORG_ID, "api_key_id": "k"})
+        if path == f"/api/v1/experiments/{EXP_ID}":
+            return FakeResponse(200, {"id": EXP_ID, "name": self.name, "state": "EXPERIMENT_SUCCEEDED"})
+        if self.mlflow_status != 200:
+            return FakeResponse(self.mlflow_status, {"message": "denied"})
+        if path.endswith("/experiments/search"):
+            return FakeResponse(200, {"experiments": self.mlflow_experiments})
+        if path.endswith("/runs/search"):
+            return FakeResponse(200, {"runs": self.runs})
+        if path.endswith("/metrics/get-history"):
+            query = {**{k: v[0] for k, v in parse_qs(urlparse(url).query).items()}, **fields}
+            pages = self.history.get(query["metric_key"], [[]])
+            index = 0 if "page_token" not in query else int(query["page_token"])
+            payload: Dict[str, Any] = {"metrics": pages[index]}
+            if index + 1 < len(pages):
+                payload["next_page_token"] = str(index + 1)
+            return FakeResponse(200, payload)
+        raise AssertionError(f"unexpected request {method} {url}")
+
+    @property
+    def mlflow_requests(self) -> List[Dict[str, Any]]:
+        return [r for r in self.requests if r["url"].startswith(MLFLOW)]
+
+
+def make_run(metric_keys: List[str]) -> Dict:
+    return {
+        "info": {"run_id": "run-abc", "status": "FINISHED", "start_time": 1000, "end_time": 2000},
+        "data": {
+            "params": [{"key": "lr", "value": "0.1"}, {"key": "epochs", "value": "3"}],
+            "metrics": [{"key": key, "value": 0.0, "timestamp": 0, "step": 0} for key in metric_keys],
+        },
+    }
+
+
+def point(key: str, step: int, value: float, timestamp: int) -> Dict:
+    return {"key": key, "step": step, "value": value, "timestamp": timestamp}
+
+
+def run_download(servers: FakeServers, cfg: Config, tmp_path: Path, fmt: str = "pretty") -> Path:
+    pool = MagicMock()
+    pool.request.side_effect = servers.request
+    with (
+        patch("hafnia.platform.mlflow.urllib3.PoolManager", return_value=pool),
+        patch("hafnia.http.urllib3.PoolManager", return_value=pool),
+    ):
+        return mlflow.download_experiment_metrics(EXP_ID, tmp_path, format=fmt, cfg=cfg)  # type: ignore[arg-type]
+
+
+def test_url_override_wins(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HAFNIA_MLFLOW_URL", "https://custom.example/")
+    assert mlflow.resolve_mlflow_url("https://anything.test") == "https://custom.example"
+
+
+def test_url_known_hosts() -> None:
+    assert mlflow.resolve_mlflow_url("https://api.hafnia.milestonesys.com") == MLFLOW
+    assert (
+        mlflow.resolve_mlflow_url("https://api.staging.projecthafnia.com")
+        == "https://mlflow.training.staging.projecthafnia.com"
+    )
+
+
+def test_url_unknown_host_tells_user_to_set_variable() -> None:
+    with pytest.raises(ValueError, match="HAFNIA_MLFLOW_URL"):
+        mlflow.resolve_mlflow_url("https://api.eu.hafnia.milestonesys.com")
+
+
+def test_invalid_id_raises_before_any_request(cfg: Config, tmp_path: Path) -> None:
+    servers = FakeServers()
+    pool = MagicMock()
+    pool.request.side_effect = servers.request
+    with patch("hafnia.platform.mlflow.urllib3.PoolManager", return_value=pool):
+        with pytest.raises(ValueError, match="not a valid experiment id"):
+            mlflow.download_experiment_metrics("x' OR '1'='1", tmp_path, cfg=cfg)
+    assert servers.requests == []
+
+
+def test_training_authentication_403_means_missing_training_service(cfg: Config, tmp_path: Path) -> None:
+    servers = FakeServers(auth_status=403)
+    with pytest.raises(ValueError, match="Training service"):
+        run_download(servers, cfg, tmp_path)
+    assert servers.mlflow_requests == []
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_mlflow_403_means_missing_training_service(cfg: Config, tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="Training service"):
+        run_download(FakeServers(mlflow_status=403), cfg, tmp_path)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_mlflow_experiment_missing(cfg: Config, tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match=rf"(?s)(?=.*{ORG_ID})(?=.*{EXP_ID})"):
+        run_download(FakeServers(mlflow_experiments=[]), cfg, tmp_path)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_run_not_found(cfg: Config, tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match=rf"(?s)(?=.*{ORG_ID})(?=.*{EXP_ID})"):
+        run_download(FakeServers(runs=[]), cfg, tmp_path)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_more_than_one_run_is_an_error(cfg: Config, tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="more than one"):
+        run_download(FakeServers(runs=[make_run([]), make_run([])]), cfg, tmp_path)
+
+
+def test_headers_filters_and_paged_history(cfg: Config, tmp_path: Path) -> None:
+    servers = FakeServers(
+        history={
+            "loss": [[point("loss", 1, 0.9, 10), point("loss", 0, 1.0, 5)], [point("loss", 2, 0.8, 15)]],
+            "acc": [[point("acc", 0, 0.1, 5)]],
+        }
+    )
+    path = run_download(servers, cfg, tmp_path)
+    assert path == tmp_path / f"baseline_{EXP_ID}" / "metrics-baseline.json"
+    assert all(r["headers"]["Authorization"] == API_KEY for r in servers.requests)
+    runs_search = next(r for r in servers.requests if r["url"].endswith("/runs/search"))
+    assert runs_search["body"]["filter"] == f"tags.organization_id = '{ORG_ID}' AND run_name = '{EXP_ID}'"
+    exp_search = next(r for r in servers.requests if r["url"].endswith("/experiments/search"))
+    assert exp_search["body"]["filter"] == f"name = '{ORG_ID}'"
+    loss_pages = [r for r in servers.mlflow_requests if "loss" in json.dumps(r["fields"]) + r["url"]]
+    assert len(loss_pages) == 2
+    document = json.loads(path.read_text(encoding="utf-8"))
+    assert [p["step"] for p in document["metrics"]["loss"]] == [0, 1, 2]
+    assert document["metrics"]["acc"] == [{"step": 0, "value": 0.1, "timestamp": 5}]
+
+
+def test_pretty_shape(cfg: Config, tmp_path: Path) -> None:
+    servers = FakeServers(runs=[make_run(["loss"])], history={"loss": [[point("loss", 0, 1.0, 5)]]})
+    path = run_download(servers, cfg, tmp_path)
+    text = path.read_text(encoding="utf-8")
+    assert text.startswith('{\n  "')
+    assert json.loads(text) == {
+        "experiment_id": EXP_ID,
+        "mlflow_run_id": "run-abc",
+        "status": "FINISHED",
+        "start_time": 1000,
+        "end_time": 2000,
+        "params": {"lr": "0.1", "epochs": "3"},
+        "metrics": {"loss": [{"step": 0, "value": 1.0, "timestamp": 5}]},
+    }
+
+
+def test_jsonl_shape(cfg: Config, tmp_path: Path) -> None:
+    servers = FakeServers(
+        history={
+            "loss": [[point("loss", 1, 0.9, 10), point("loss", 0, 1.0, 5)]],
+            "acc": [[point("acc", 0, 0.1, 5)]],
+        }
+    )
+    path = run_download(servers, cfg, tmp_path, fmt="jsonl")
+    assert path.name == "metrics-baseline.jsonl"
+    lines = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    assert lines[0]["mlflow_run_id"] == "run-abc" and lines[0]["params"] == {"lr": "0.1", "epochs": "3"}
+    assert "metrics" not in lines[0]
+    assert lines[1:] == [
+        {"key": "acc", "step": 0, "value": 0.1, "timestamp": 5},
+        {"key": "loss", "step": 0, "value": 1.0, "timestamp": 5},
+        {"key": "loss", "step": 1, "value": 0.9, "timestamp": 10},
+    ]
+
+
+def test_run_without_metrics(cfg: Config, tmp_path: Path) -> None:
+    servers = FakeServers(runs=[make_run([])])
+    pretty = run_download(servers, cfg, tmp_path)
+    assert json.loads(pretty.read_text(encoding="utf-8"))["metrics"] == {}
+    jsonl = run_download(servers, cfg, tmp_path, fmt="jsonl")
+    assert len(jsonl.read_text(encoding="utf-8").splitlines()) == 1
+
+
+def test_long_history_is_not_downsampled(cfg: Config, tmp_path: Path) -> None:
+    pages: List[List[Dict]] = [
+        [point("loss", i, float(i), i) for i in range(start, start + 5000)] for start in (0, 5000, 10000)
+    ]
+    servers = FakeServers(runs=[make_run(["loss"])], history={"loss": pages})
+    path = run_download(servers, cfg, tmp_path)
+    assert len(json.loads(path.read_text(encoding="utf-8"))["metrics"]["loss"]) == 15000

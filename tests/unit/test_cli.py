@@ -408,3 +408,28 @@ def test_download_cli_default_output_dir_is_cwd(experiment_cli: CliRunner, monke
     monkeypatch.setattr("hafnia.platform.experiment.download_experiment_model", fake)
     experiment_cli.invoke(cli.main, ["experiment", "download-model", EXPERIMENT_ID])
     assert fake.call_args.kwargs["output_dir"] == Path(".")
+
+
+def test_download_metrics_cli(experiment_cli: CliRunner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    written = tmp_path / "metrics-x.json"
+    fake = MagicMock(side_effect=noisy_sdk_function(written))
+    monkeypatch.setattr("hafnia.platform.mlflow.download_experiment_metrics", fake)
+    result = experiment_cli.invoke(cli.main, ["experiment", "download-metrics", EXPERIMENT_ID, "-o", str(tmp_path)])
+    assert result.exit_code == 0, result.stderr
+    assert result.stdout.strip() == str(written)
+    assert "progress-line" in result.stderr
+    assert fake.call_args.args[0] == EXPERIMENT_ID
+    assert fake.call_args.kwargs["output_dir"] == tmp_path
+    assert fake.call_args.kwargs["format"] == "pretty"
+
+    experiment_cli.invoke(cli.main, ["experiment", "download-metrics", EXPERIMENT_ID, "--format", "jsonl"])
+    assert fake.call_args.kwargs["format"] == "jsonl"
+
+
+def test_download_metrics_cli_error(experiment_cli: CliRunner, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = MagicMock(side_effect=ValueError("needs the Training service"))
+    monkeypatch.setattr("hafnia.platform.mlflow.download_experiment_metrics", fake)
+    result = experiment_cli.invoke(cli.main, ["experiment", "download-metrics", EXPERIMENT_ID])
+    assert result.exit_code != 0
+    assert "needs the Training service" in result.stderr
+    assert result.stdout == ""
