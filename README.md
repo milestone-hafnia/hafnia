@@ -106,7 +106,7 @@ hafnia profile     ls | active | use | rm | create               # Manage local 
 hafnia dataset     ls | download | delete                        # Manage datasets on the platform
 hafnia recipe      ls | create | rm                              # Manage dataset recipes on the platform
 hafnia trainer     ls | create | update | create-zip | view-zip  # Manage trainer packages
-hafnia experiment  ls | create | environments                    # Launch and inspect experiments
+hafnia experiment  ls | create | environments | download-model | download-logs | download-metrics  # Launch, inspect and download results
 hafnia runc        build | build-local | launch-local            # Build and run trainer packages locally
 ```
 
