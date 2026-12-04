@@ -1,6 +1,8 @@
 import json
+from email.message import Message
 from pathlib import Path
 from typing import Dict, Optional, Union
+from urllib.parse import unquote, urlparse
 
 import urllib3
 
@@ -129,5 +131,44 @@ def delete(endpoint: str, headers: Dict) -> Dict:
             error_details = response.data.decode("utf-8")
             raise urllib3.exceptions.HTTPError(f"Request failed with status {response.status}: {error_details}")
         return json.loads(response.data.decode("utf-8")) if response.data else {}
+    finally:
+        http.clear()
+
+
+def _download_file_name(url: str, content_disposition: Optional[str]) -> str:
+    if content_disposition:
+        message = Message()
+        message["Content-Disposition"] = content_disposition
+        name = message.get_filename()
+        if name and Path(name).name:
+            return Path(name).name
+    url_name = Path(unquote(urlparse(url).path)).name
+    return url_name or "download"
+
+
+def download_file(url: str, output_dir: Path) -> Path:
+    """Streams a file from a (presigned) URL into output_dir without sending any credentials.
+
+    The file name comes from the Content-Disposition header, falling back to the last URL path segment.
+    """
+    output_dir = Path(output_dir)
+    http = urllib3.PoolManager(retries=urllib3.Retry(3))
+    try:
+        response = http.request("GET", url, preload_content=False)
+        try:
+            if response.status != 200:
+                error_details = response.data.decode("utf-8", errors="replace")
+                raise urllib3.exceptions.HTTPError(f"Request failed with status {response.status}: {error_details}")
+            file_name = _download_file_name(url, response.headers.get("Content-Disposition"))
+            output_dir.mkdir(parents=True, exist_ok=True)
+            destination = output_dir / file_name
+            partial = destination.with_name(destination.name + ".part")
+            with open(partial, "wb") as file:
+                for chunk in response.stream(1024 * 1024):
+                    file.write(chunk)
+            partial.replace(destination)
+            return destination
+        finally:
+            response.release_conn()
     finally:
         http.clear()
