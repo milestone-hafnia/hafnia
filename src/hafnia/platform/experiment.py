@@ -1,6 +1,13 @@
-from typing import Dict, List, Optional
+import json
+import re
+import uuid
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Literal, Optional
+
+import urllib3
 
 from hafnia import http
+from hafnia.log import user_logger
 from hafnia.utils import pretty_print_list_as_table, timed
 from hafnia_cli.config import Config
 
@@ -112,3 +119,101 @@ def pretty_print_experiments(experiments: List[Dict]) -> None:
         dict_items=experiments,
         column_name_to_key_mapping=EXPERIMENT_FIELDS,
     )
+
+
+OutputFormat = Literal["pretty", "jsonl"]
+EXPERIMENT_SUCCEEDED = "EXPERIMENT_SUCCEEDED"
+LOGS_PAGE_SIZE = 1000
+MAX_NAME_LENGTH = 100
+
+
+def validate_experiment_id(experiment_id: str) -> str:
+    try:
+        return str(uuid.UUID(experiment_id))
+    except ValueError:
+        raise ValueError(f"'{experiment_id}' is not a valid experiment id (expected a UUID).") from None
+
+
+def sanitize_name(name: str) -> str:
+    """Same rule the backend uses for download names, cut to a safe length; never empty."""
+    cleaned = re.sub(r"[^\w.\-]", "_", name, flags=re.ASCII).strip("_")[:MAX_NAME_LENGTH]
+    return cleaned or "experiment"
+
+
+def experiment_folder(output_dir: Path, name: str, experiment_id: str) -> Path:
+    """Folder `<output_dir>/<name>_<id>`: experiment names are not unique, ids are."""
+    return Path(output_dir) / f"{sanitize_name(name)}_{experiment_id}"
+
+
+def write_output_file(folder: Path, stem: str, document: Any, lines: Iterable[Any], format: OutputFormat) -> Path:
+    """Writes `document` as indented JSON (pretty) or `lines` as one compact JSON object per line (jsonl)."""
+    if format not in ("pretty", "jsonl"):
+        raise ValueError(f"Unsupported format '{format}'. Use 'pretty' or 'jsonl'.")
+    folder.mkdir(parents=True, exist_ok=True)
+    if format == "pretty":
+        path = folder / f"{stem}.json"
+        content = json.dumps(document, indent=2, ensure_ascii=False)
+    else:
+        path = folder / f"{stem}.jsonl"
+        content = "".join(json.dumps(line, ensure_ascii=False) + "\n" for line in lines)
+    with open(path, "w", encoding="utf-8", newline="\n") as file:
+        file.write(content)
+    return path
+
+
+def get_experiment(experiment_id: str, cfg: Optional[Config] = None) -> Dict:
+    cfg = cfg or Config()
+    experiment_id = validate_experiment_id(experiment_id)
+    endpoint = f"{cfg.get_platform_endpoint('experiments')}/{experiment_id}"
+    return http.fetch(endpoint, headers={"Authorization": cfg.api_key})
+
+
+def download_experiment_model(experiment_id: str, output_dir: Path = Path("."), cfg: Optional[Config] = None) -> Path:
+    """Download the trained model of a succeeded experiment into `<output_dir>/<name>_<id>/`."""
+    cfg = cfg or Config()
+    experiment_id = validate_experiment_id(experiment_id)
+    experiment = get_experiment(experiment_id, cfg=cfg)
+    state = experiment.get("state")
+    if state != EXPERIMENT_SUCCEEDED:
+        raise ValueError(
+            f"Experiment {experiment_id} is in state '{state}'; a model exists only after {EXPERIMENT_SUCCEEDED}."
+        )
+
+    endpoint = f"{cfg.get_platform_endpoint('experiments')}/{experiment_id}/model"
+    try:
+        response = http.fetch(endpoint, headers={"Authorization": cfg.api_key})
+    except urllib3.exceptions.HTTPError as error:
+        if "status 404" in str(error):
+            raise ValueError(f"Experiment {experiment_id} succeeded but produced no model.") from error
+        raise
+    folder = experiment_folder(output_dir, experiment.get("name", ""), experiment_id)
+    user_logger.info(f"Downloading model of experiment {experiment_id}")
+    return http.download_file(response["path"], folder)
+
+
+def download_experiment_logs(
+    experiment_id: str,
+    output_dir: Path = Path("."),
+    format: OutputFormat = "pretty",
+    cfg: Optional[Config] = None,
+) -> Path:
+    """Download all log records of an experiment (any state) into `<output_dir>/<name>_<id>/`."""
+    cfg = cfg or Config()
+    experiment_id = validate_experiment_id(experiment_id)
+    experiment = get_experiment(experiment_id, cfg=cfg)
+    name = experiment.get("name", "")
+
+    endpoint = f"{cfg.get_platform_endpoint('experiments')}/{experiment_id}/logs"
+    headers = {"Authorization": cfg.api_key}
+    records: List[Dict] = []
+    params: Dict[str, Any] = {"order": "asc", "limit": LOGS_PAGE_SIZE}
+    user_logger.info(f"Downloading logs of experiment {experiment_id}")
+    while True:
+        page = http.fetch(endpoint, headers=headers, params=params)
+        records.extend(page)  # type: ignore[arg-type]
+        if len(page) < LOGS_PAGE_SIZE:  # type: ignore[arg-type]
+            break
+        params = {"order": "asc", "limit": LOGS_PAGE_SIZE, "after": page[-1]["created_at"]}  # type: ignore[index]
+
+    folder = experiment_folder(output_dir, name, experiment_id)
+    return write_output_file(folder, f"logs-{sanitize_name(name)}", records, records, format)
