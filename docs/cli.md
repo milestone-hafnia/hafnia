@@ -119,12 +119,16 @@ hafnia experiment download-metrics EXPERIMENT_ID [-o DIR]
   name is the one the platform assigns (`model-<experiment name>.<ext>`). A progress bar shows the transfer.
 - `download-logs` works for any state, including failed and running experiments, and fetches every record in time order
   into `logs-<experiment name>.jsonl` (one JSON object per line).
-- `download-info` reads the experiment's MLflow run and writes `info-<experiment name>.json`: run status, start and
-  end time, and the params the trainer logged (hyperparameters, hardware). It downloads no metric history.
+- `download-info` writes `info-<experiment name>.json` with three keys: `experiment` (the platform's record: state,
+  error, command, dataset recipe, environment, times, cost), `run` (the MLflow run: status, times and the params the
+  trainer logged, such as hyperparameters and hardware) and `run_note`. It downloads no metric history. If the experiment
+  has no tracked run, for example because it failed before training started, `run` is `null`, `run_note` says why (also
+  printed on stderr) and the command still succeeds, so check `experiment.state` for what happened. Download links,
+  checkpoints and user ids are never written.
 - `download-metrics` writes `metrics-<experiment name>.jsonl`: the full, non-downsampled history of every metric, one
   `{key, step, value, timestamp}` point per line. It does not include the run info; use `download-info` for that.
-- `download-info` and `download-metrics` need an API key that includes the Training service (the key you create for
-  Training aaS). The tracking service address is derived from the platform URL for production and staging; for any other
+- The `run` part of `download-info` and all of `download-metrics` need an API key that includes the Training service (the
+  key you create for Training aaS); `download-metrics` fails without a run. The tracking service address is derived from the platform URL for production and staging; for any other
   platform set `HAFNIA_MLFLOW_URL`.
 - The download commands print only the written file path on stdout (for metrics, the metrics file). Progress, a short
   summary and errors go to stderr and failures exit non-zero, so scripts can capture the path:

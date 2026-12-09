@@ -127,6 +127,26 @@ EXPERIMENT_SUCCEEDED = "EXPERIMENT_SUCCEEDED"
 LOGS_PAGE_SIZE = 1000
 MAX_NAME_LENGTH = 100
 EXPERIMENT_JSONL_FIELDS = ("id", "name", "state", "created_at", "description")
+# What `download-info` writes of the platform record. An allow-list on purpose: the API also returns `artifact_url`
+# (a signed link), `checkpoints` and user/workspace ids, which must not end up in a file.
+EXPERIMENT_INFO_FIELDS = (
+    "id",
+    "name",
+    "description",
+    "state",
+    "status_headline",
+    "error",
+    "command",
+    "dataset_recipe",
+    "environment",
+    "tier",
+    "created_at",
+    "training_started_at",
+    "training_finished_at",
+    "training_duration_seconds",
+    "cost",
+    "credits_consumed",
+)
 
 
 def validate_experiment_id(experiment_id: str) -> str:
@@ -175,6 +195,11 @@ def format_experiments_jsonl(experiments: List[Dict]) -> str:
         json.dumps({field: experiment.get(field) for field in EXPERIMENT_JSONL_FIELDS}, ensure_ascii=False)
         for experiment in experiments
     )
+
+
+def select_experiment_info(experiment: Dict) -> Dict:
+    """Only the allow-listed fields of the platform's experiment record."""
+    return {field: experiment.get(field) for field in EXPERIMENT_INFO_FIELDS}
 
 
 def get_experiment(experiment_id: str, cfg: Optional[Config] = None) -> Dict:

@@ -5,8 +5,10 @@ from unittest.mock import MagicMock, patch
 from urllib.parse import parse_qs, urlparse
 
 import pytest
+import urllib3
 
 from hafnia.platform import mlflow
+from hafnia.platform.experiment import EXPERIMENT_INFO_FIELDS
 from hafnia_cli.config import Config
 
 EXP_ID = "5e454c0d-fdf1-4d1f-9732-771d7fecd28e"
@@ -47,8 +49,12 @@ class FakeServers:
         runs: Optional[List[Dict]] = None,
         history: Optional[Dict[str, List[List[Dict]]]] = None,
         mlflow_status: int = 200,
+        state: str = "EXPERIMENT_SUCCEEDED",
+        platform_status: int = 200,
     ) -> None:
         self.name = name
+        self.state = state
+        self.platform_status = platform_status
         self.auth_status = auth_status
         self.mlflow_experiments = [{"experiment_id": "7"}] if mlflow_experiments is None else mlflow_experiments
         self.runs = runs if runs is not None else [make_run(["loss", "acc"])]
@@ -67,7 +73,9 @@ class FakeServers:
                 return FakeResponse(self.auth_status, {"detail": "no"})
             return FakeResponse(200, {"user_id": "u", "organization_id": ORG_ID, "api_key_id": "k"})
         if path == f"/api/v1/experiments/{EXP_ID}":
-            return FakeResponse(200, {"id": EXP_ID, "name": self.name, "state": "EXPERIMENT_SUCCEEDED"})
+            if self.platform_status != 200:
+                return FakeResponse(self.platform_status, {"detail": "not found"})
+            return FakeResponse(200, platform_record(self.name, self.state))
         if self.mlflow_status != 200:
             return FakeResponse(self.mlflow_status, {"message": "denied"})
         if path.endswith("/experiments/search"):
@@ -87,6 +95,22 @@ class FakeServers:
     @property
     def mlflow_requests(self) -> List[Dict[str, Any]]:
         return [r for r in self.requests if r["url"].startswith(MLFLOW)]
+
+
+def platform_record(name: str, state: str) -> Dict[str, Any]:
+    """What GET /experiments/{id} returns: the allow-listed fields plus ones that must never reach the file."""
+    record: Dict[str, Any] = {field: f"value-of-{field}" for field in EXPERIMENT_INFO_FIELDS}
+    record.update({"id": EXP_ID, "name": name, "state": state, "error": None, "cost": None})
+    record.update(
+        {
+            "artifact_url": "https://signed.example/artifact?X-Amz-Signature=secret",
+            "checkpoints": [{"id": "c1", "filename": "ckpt.pt"}],
+            "workspace": "workspace-1",
+            "created_by": "user-1",
+            "updated_by": "user-2",
+        }
+    )
+    return record
 
 
 def make_run(metric_keys: List[str]) -> Dict:
@@ -206,20 +230,36 @@ def test_headers_filters_and_paged_history(cfg: Config, tmp_path: Path) -> None:
     assert [p for p in points if p["key"] == "acc"] == [{"key": "acc", "step": 0, "value": 0.1, "timestamp": 5}]
 
 
-def test_info_is_one_indented_json_file(cfg: Config, tmp_path: Path) -> None:
+def read_info(path: Path) -> Dict[str, Any]:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def test_info_has_experiment_run_and_note(cfg: Config, tmp_path: Path) -> None:
     servers = FakeServers(runs=[make_run(["loss"])], history={"loss": [[point("loss", 0, 1.0, 5)]]})
     path = run_info_download(servers, cfg, tmp_path)
     assert path == tmp_path / f"baseline_{EXP_ID}" / "info-baseline.json"
     text = path.read_text(encoding="utf-8")
     assert text.startswith('{\n  "')
-    assert json.loads(text) == {
-        "experiment_id": EXP_ID,
+    document = json.loads(text)
+    assert list(document) == ["experiment", "run", "run_note"]
+    assert document["run_note"] is None
+    assert document["run"] == {
         "mlflow_run_id": "run-abc",
         "status": "FINISHED",
         "start_time": 1000,
         "end_time": 2000,
         "params": {"lr": "0.1", "epochs": "3"},
     }
+    assert set(document["experiment"]) == set(EXPERIMENT_INFO_FIELDS)
+    assert document["experiment"]["state"] == "EXPERIMENT_SUCCEEDED"
+    assert document["experiment"]["id"] == EXP_ID
+
+
+def test_info_never_writes_links_checkpoints_or_identifiers(cfg: Config, tmp_path: Path) -> None:
+    path = run_info_download(FakeServers(), cfg, tmp_path)
+    text = path.read_text(encoding="utf-8")
+    for forbidden in ("artifact_url", "X-Amz-Signature", "checkpoints", "ckpt.pt", "workspace", "created_by", "user-1"):
+        assert forbidden not in text
 
 
 def test_info_does_not_request_metric_history(cfg: Config, tmp_path: Path) -> None:
@@ -232,17 +272,62 @@ def test_info_does_not_request_metric_history(cfg: Config, tmp_path: Path) -> No
 def test_info_without_params(cfg: Config, tmp_path: Path) -> None:
     run = make_run([])
     run["data"]["params"] = []
-    path = run_info_download(FakeServers(runs=[run]), cfg, tmp_path)
-    assert json.loads(path.read_text(encoding="utf-8"))["params"] == {}
+    document = read_info(run_info_download(FakeServers(runs=[run]), cfg, tmp_path))
+    assert document["run"]["params"] == {}
+    assert document["run_note"] is None
 
 
-def test_info_uses_the_same_lookup_and_errors(cfg: Config, tmp_path: Path) -> None:
+def test_info_failed_before_training_keeps_the_platform_part(cfg: Config, tmp_path: Path) -> None:
+    servers = FakeServers(runs=[], state="EXPERIMENT_FAILED")
+    with patch("hafnia.platform.mlflow.user_logger") as user_logger:
+        path = run_info_download(servers, cfg, tmp_path)
+    document = read_info(path)
+    assert document["run"] is None
+    assert document["experiment"]["state"] == "EXPERIMENT_FAILED"
+    assert "failed before training started" in document["run_note"]
+    assert document["run_note"] in user_logger.warning.call_args.args[0]
+
+
+def test_info_key_without_training_service(cfg: Config, tmp_path: Path) -> None:
     servers = FakeServers(auth_status=403)
-    with pytest.raises(ValueError, match="Training service"):
+    with patch("hafnia.platform.mlflow.user_logger") as user_logger:
+        path = run_info_download(servers, cfg, tmp_path)
+    document = read_info(path)
+    assert document["run"] is None and "Training service" in document["run_note"]
+    assert document["experiment"]["id"] == EXP_ID
+    assert servers.mlflow_requests == []
+    assert "Training service" in user_logger.warning.call_args.args[0]
+
+
+def test_info_mlflow_403_is_a_note_too(cfg: Config, tmp_path: Path) -> None:
+    document = read_info(run_info_download(FakeServers(mlflow_status=403), cfg, tmp_path))
+    assert document["run"] is None and "Training service" in document["run_note"]
+
+
+def test_info_unknown_tracking_address(cfg: Config, tmp_path: Path) -> None:
+    cfg.platform_url = "https://api.eu.hafnia.milestonesys.com"  # type: ignore[misc]
+    servers = FakeServers()
+    document = read_info(run_info_download(servers, cfg, tmp_path))
+    assert document["run"] is None and "HAFNIA_MLFLOW_URL" in document["run_note"]
+    assert servers.mlflow_requests == []
+
+
+def test_info_more_than_one_run_is_a_note(cfg: Config, tmp_path: Path) -> None:
+    document = read_info(run_info_download(FakeServers(runs=[make_run([]), make_run([])]), cfg, tmp_path))
+    assert document["run"] is None and "more than one" in document["run_note"]
+
+
+def test_info_tracking_service_error_raises_and_writes_nothing(cfg: Config, tmp_path: Path) -> None:
+    with pytest.raises(urllib3.exceptions.HTTPError, match="500"):
+        run_info_download(FakeServers(mlflow_status=500), cfg, tmp_path)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_info_platform_error_raises_and_writes_nothing(cfg: Config, tmp_path: Path) -> None:
+    servers = FakeServers(platform_status=404)
+    with pytest.raises(urllib3.exceptions.HTTPError, match="404"):
         run_info_download(servers, cfg, tmp_path)
     assert servers.mlflow_requests == []
-    with pytest.raises(ValueError, match=rf"(?s)(?=.*{ORG_ID})(?=.*{EXP_ID})"):
-        run_info_download(FakeServers(runs=[]), cfg, tmp_path)
     assert list(tmp_path.iterdir()) == []
 
 
@@ -254,6 +339,12 @@ def test_info_invalid_id_raises_before_any_request(cfg: Config, tmp_path: Path) 
         with pytest.raises(ValueError, match="not a valid experiment id"):
             mlflow.download_experiment_info("nope", tmp_path, cfg=cfg)
     assert servers.requests == []
+
+
+def test_metrics_without_run_still_fails_with_the_hint(cfg: Config, tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="failed before training started"):
+        run_download(FakeServers(runs=[]), cfg, tmp_path)
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_metrics_write_only_the_points_file(cfg: Config, tmp_path: Path) -> None:

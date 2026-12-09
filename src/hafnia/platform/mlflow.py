@@ -1,7 +1,7 @@
 import json
 import os
 from pathlib import Path
-from typing import Any, Dict, List, NamedTuple, Optional
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 from urllib.parse import urlparse
 
 import urllib3
@@ -13,6 +13,7 @@ from hafnia.platform.experiment import (
     experiment_folder,
     get_experiment,
     sanitize_name,
+    select_experiment_info,
     stderr_console,
     validate_experiment_id,
     write_json_file,
@@ -75,7 +76,10 @@ def _get_organization_id(cfg: Config) -> str:
 
 
 def _find_run(mlflow_url: str, cfg: Config, organization_id: str, experiment_id: str) -> Dict:
-    not_found = f"No tracked run found for experiment {experiment_id} in organization {organization_id}."
+    not_found = (
+        f"No tracked run found for experiment {experiment_id} in organization {organization_id}. "
+        "The experiment may have failed before training started."
+    )
     if "'" in organization_id:
         raise ValueError(f"Unexpected organization id '{organization_id}'.")
     experiments = _request(
@@ -131,37 +135,66 @@ class TrackedRun(NamedTuple):
     run: Dict
 
 
-def _lookup_run(experiment_id: str, cfg: Config) -> TrackedRun:
-    """The lookup shared by `download_experiment_info` and `download_experiment_metrics` (design D11, D12)."""
-    experiment_id = validate_experiment_id(experiment_id)
+def _find_tracked_run(experiment_id: str, cfg: Config) -> Tuple[str, Dict]:
+    """(tracking service url, MLflow run) of an experiment. Raises ValueError when the run cannot be reached or found."""
     mlflow_url = resolve_mlflow_url(cfg.platform_url)
     organization_id = _get_organization_id(cfg)
+    return mlflow_url, _find_run(mlflow_url, cfg, organization_id, experiment_id)
+
+
+def _lookup_run(experiment_id: str, cfg: Config) -> TrackedRun:
+    """Strict lookup for `download_experiment_metrics`: a missing run is an error."""
+    experiment_id = validate_experiment_id(experiment_id)
     name = get_experiment(experiment_id, cfg=cfg).get("name", "")
-    run = _find_run(mlflow_url, cfg, organization_id, experiment_id)
+    mlflow_url, run = _find_tracked_run(experiment_id, cfg)
     return TrackedRun(experiment_id, name, mlflow_url, run)
 
 
-def download_experiment_info(experiment_id: str, output_dir: Path = Path("."), cfg: Optional[Config] = None) -> Path:
-    """Download the MLflow run information and params of an experiment, without any metric history.
-
-    Writes `info-<name>.json` into `<output_dir>/<name>_<id>/` and returns its path.
-    """
-    cfg = cfg or Config()
-    user_logger.info(f"Downloading run info of experiment {experiment_id}")
-    with stderr_console().status("Looking up the tracked run"):
-        tracked = _lookup_run(experiment_id, cfg)
-    info, data = tracked.run["info"], tracked.run.get("data", {})
-    run_info = {
-        "experiment_id": tracked.experiment_id,
+def _run_info(run: Dict) -> Dict[str, Any]:
+    info, data = run["info"], run.get("data", {})
+    return {
         "mlflow_run_id": info["run_id"],
         "status": info.get("status"),
         "start_time": info.get("start_time"),
         "end_time": info.get("end_time"),
         "params": {param["key"]: param["value"] for param in data.get("params", [])},
     }
-    folder = experiment_folder(output_dir, tracked.name, tracked.experiment_id)
-    path = write_json_file(folder / f"info-{sanitize_name(tracked.name)}.json", run_info)
-    user_logger.info(f"Saved run info ({info.get('status')}, {len(run_info['params'])} params) to {path}")
+
+
+def download_experiment_info(experiment_id: str, output_dir: Path = Path("."), cfg: Optional[Config] = None) -> Path:
+    """Download the info of an experiment: the platform record plus the MLflow run, without any metric history.
+
+    Writes `info-<name>.json` with the keys `experiment` (allow-listed platform fields), `run` and `run_note` into
+    `<output_dir>/<name>_<id>/` and returns its path. When the run cannot be used (the experiment failed before training
+    started, the key lacks the Training service, unknown tracking address) `run` is null and `run_note` says why; the
+    note is also logged as a warning. Platform and tracking-service errors still raise.
+    """
+    cfg = cfg or Config()
+    experiment_id = validate_experiment_id(experiment_id)
+    experiment = get_experiment(experiment_id, cfg=cfg)
+    name = experiment.get("name", "")
+
+    user_logger.info(f"Downloading info of experiment {experiment_id}")
+    run_info: Optional[Dict[str, Any]] = None
+    run_note: Optional[str] = None
+    try:
+        with stderr_console().status("Looking up the tracked run"):
+            _, run = _find_tracked_run(experiment_id, cfg)
+        run_info = _run_info(run)
+    except ValueError as error:
+        run_note = str(error)
+        user_logger.warning(f"No run info in the file: {run_note}")
+
+    folder = experiment_folder(output_dir, name, experiment_id)
+    document = {"experiment": select_experiment_info(experiment), "run": run_info, "run_note": run_note}
+    path = write_json_file(folder / f"info-{sanitize_name(name)}.json", document)
+    state = experiment.get("state")
+    if run_info is None:
+        user_logger.info(f"Saved info (state {state}, no run info) to {path}")
+    else:
+        user_logger.info(
+            f"Saved info (state {state}, run {run_info['status']}, {len(run_info['params'])} params) to {path}"
+        )
     return path
 
 

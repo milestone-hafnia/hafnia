@@ -115,10 +115,12 @@ def cmd_download_logs(cfg: Config, experiment_id: str, output_dir: Path) -> None
 @output_dir_option
 @click.pass_obj
 def cmd_download_info(cfg: Config, experiment_id: str, output_dir: Path) -> None:
-    """Download the run info and params (status, times, hyperparameters, hardware) of an experiment as JSON.
+    """Download the info of an experiment as JSON: platform record (state, error, command, cost) and MLflow run.
 
-    Prints the written file path. No metric history is downloaded; for that use download-metrics.
-    Needs an API key with the Training service. Set HAFNIA_MLFLOW_URL for platforms the SDK does not know.
+    Prints the written file path. The run part (status, times, hyperparameters, hardware) is null, with a note, when
+    the experiment has no tracked run, for example when it failed before training started. No metric history is
+    downloaded; for that use download-metrics. The run needs an API key with the Training service; set
+    HAFNIA_MLFLOW_URL for platforms the SDK does not know.
     """
     from hafnia.platform.mlflow import download_experiment_info
 
