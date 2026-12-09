@@ -20,6 +20,14 @@ from rich.progress import (
 DOWNLOAD_TIMEOUT_SECONDS = 60
 
 
+class HTTPStatusError(urllib3.exceptions.HTTPError):
+    """A non-success response. Still an `urllib3.exceptions.HTTPError` with the same message, plus the status code."""
+
+    def __init__(self, status: int, details: str) -> None:
+        super().__init__(f"Request failed with status {status}: {details}")
+        self.status = status
+
+
 def fetch(endpoint: str, headers: Dict, params: Optional[Dict] = None) -> Dict:
     """Fetches data from the API endpoint.
 
@@ -40,7 +48,7 @@ def fetch(endpoint: str, headers: Dict, params: Optional[Dict] = None) -> Dict:
         response = http.request("GET", endpoint, fields=params, headers=headers)
         if response.status != 200:
             error_details = response.data.decode("utf-8")
-            raise urllib3.exceptions.HTTPError(f"Request failed with status {response.status}: {error_details}")
+            raise HTTPStatusError(response.status, error_details)
 
         return json.loads(response.data.decode("utf-8"))
     finally:
@@ -92,7 +100,7 @@ def post(endpoint: str, headers: Dict, data: Union[Path, Dict, bytes, str], mult
 
         if response.status not in (200, 201):
             error_details = response.data.decode("utf-8")
-            raise urllib3.exceptions.HTTPError(f"Request failed with status {response.status}: {error_details}")
+            raise HTTPStatusError(response.status, error_details)
 
         return json.loads(response.data.decode("utf-8"))
     finally:
@@ -127,7 +135,7 @@ def patch(endpoint: str, headers: Dict, data: Union[Dict, bytes, str], multipart
 
         if response.status not in (200, 202):
             error_details = response.data.decode("utf-8")
-            raise urllib3.exceptions.HTTPError(f"Request failed with status {response.status}: {error_details}")
+            raise HTTPStatusError(response.status, error_details)
 
         return json.loads(response.data.decode("utf-8"))
     finally:
@@ -142,7 +150,7 @@ def delete(endpoint: str, headers: Dict) -> Dict:
 
         if response.status not in (200, 204):
             error_details = response.data.decode("utf-8")
-            raise urllib3.exceptions.HTTPError(f"Request failed with status {response.status}: {error_details}")
+            raise HTTPStatusError(response.status, error_details)
         return json.loads(response.data.decode("utf-8")) if response.data else {}
     finally:
         http.clear()

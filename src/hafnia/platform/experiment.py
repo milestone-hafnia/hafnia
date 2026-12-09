@@ -2,15 +2,14 @@ import json
 import re
 import uuid
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, List, Optional
 
-import urllib3
 from rich.console import Console
 from rich.filesize import decimal as format_file_size
 
 from hafnia import http
 from hafnia.log import user_logger
-from hafnia.utils import pretty_print_list_as_table, timed
+from hafnia.utils import pretty_print_list_as_table, save_jsonl, timed
 from hafnia_cli.config import Config
 
 
@@ -172,23 +171,6 @@ def stderr_console() -> Console:
     return Console(stderr=True)
 
 
-def write_jsonl_file(path: Path, records: Iterable[Any]) -> Path:
-    """Writes one compact JSON object per line."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "w", encoding="utf-8", newline="\n") as file:
-        for record in records:
-            file.write(json.dumps(record, ensure_ascii=False) + "\n")
-    return path
-
-
-def write_json_file(path: Path, document: Any) -> Path:
-    """Writes one indented JSON document."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "w", encoding="utf-8", newline="\n") as file:
-        file.write(json.dumps(document, indent=2, ensure_ascii=False))
-    return path
-
-
 def format_experiments_jsonl(experiments: List[Dict]) -> str:
     """One JSON object per experiment per line, with the fields of the experiment table."""
     return "\n".join(
@@ -223,8 +205,8 @@ def download_experiment_model(experiment_id: str, output_dir: Path = Path("."), 
     endpoint = f"{cfg.get_platform_endpoint('experiments')}/{experiment_id}/model"
     try:
         response = http.fetch(endpoint, headers={"Authorization": cfg.api_key})
-    except urllib3.exceptions.HTTPError as error:
-        if "status 404" in str(error):
+    except http.HTTPStatusError as error:
+        if error.status == 404:
             raise ValueError(f"Experiment {experiment_id} succeeded but produced no model.") from error
         raise
     folder = experiment_folder(output_dir, experiment.get("name", ""), experiment_id)
@@ -256,6 +238,6 @@ def download_experiment_logs(experiment_id: str, output_dir: Path = Path("."), c
             params = {"order": "asc", "limit": LOGS_PAGE_SIZE, "after": page[-1]["created_at"]}  # type: ignore[index]
 
     folder = experiment_folder(output_dir, name, experiment_id)
-    path = write_jsonl_file(folder / f"logs-{sanitize_name(name)}.jsonl", records)
+    path = save_jsonl(folder / f"logs-{sanitize_name(name)}.jsonl", records)
     user_logger.info(f"Saved {len(records)} log records ({format_file_size(path.stat().st_size)}) to {path}")
     return path

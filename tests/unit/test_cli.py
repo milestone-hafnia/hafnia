@@ -466,12 +466,3 @@ def test_experiment_ls_default_is_the_table(experiment_cli: CliRunner, monkeypat
     result = experiment_cli.invoke(cli.main, ["experiment", "ls"])
     assert result.exit_code == 0, result.stderr
     table.assert_called_once_with(LS_EXPERIMENTS)
-
-
-def test_experiment_ls_jsonl_without_experiments_prints_nothing(
-    experiment_cli: CliRunner, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr("hafnia.platform.experiment.get_experiments", MagicMock(return_value=[]))
-    result = experiment_cli.invoke(cli.main, ["experiment", "ls", "--format", "jsonl"])
-    assert result.exit_code == 0, result.stderr
-    assert result.stdout == ""

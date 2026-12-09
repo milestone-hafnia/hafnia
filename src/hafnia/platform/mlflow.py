@@ -1,10 +1,8 @@
-import json
 import os
 from pathlib import Path
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 from urllib.parse import urlparse
 
-import urllib3
 from rich.filesize import decimal as format_file_size
 
 from hafnia import http
@@ -16,9 +14,8 @@ from hafnia.platform.experiment import (
     select_experiment_info,
     stderr_console,
     validate_experiment_id,
-    write_json_file,
-    write_jsonl_file,
 )
+from hafnia.utils import save_json, save_jsonl
 from hafnia_cli.config import Config
 
 MLFLOW_URL_ENV_VAR = "HAFNIA_MLFLOW_URL"
@@ -46,30 +43,23 @@ def resolve_mlflow_url(platform_url: str) -> str:
 
 
 def _request(method: str, url: str, api_key: str, params: Optional[Dict] = None, body: Optional[Dict] = None) -> Dict:
+    """GET or POST to the tracking service. A 403 means the key lacks the Training service."""
     headers = {"Authorization": api_key}
-    pool = urllib3.PoolManager(retries=urllib3.Retry(3))
     try:
-        if body is not None:
-            headers["Content-Type"] = "application/json"
-            response = pool.request(method, url, body=json.dumps(body), headers=headers)
-        else:
-            response = pool.request(method, url, fields=params or {}, headers=headers)
-        if response.status == 403:
-            raise ValueError(NEEDS_TRAINING_SERVICE)
-        if response.status != 200:
-            raise urllib3.exceptions.HTTPError(
-                f"Request failed with status {response.status}: {response.data.decode('utf-8', errors='replace')}"
-            )
-        return json.loads(response.data.decode("utf-8"))
-    finally:
-        pool.clear()
+        if method == "POST":
+            return http.post(url, headers=headers, data=body or {})
+        return http.fetch(url, headers=headers, params=params)
+    except http.HTTPStatusError as error:
+        if error.status == 403:
+            raise ValueError(NEEDS_TRAINING_SERVICE) from error
+        raise
 
 
 def _get_organization_id(cfg: Config) -> str:
     try:
         response = http.fetch(f"{cfg.platform_url}/training-authentication", headers={"Authorization": cfg.api_key})
-    except urllib3.exceptions.HTTPError as error:
-        if "status 403" in str(error):
+    except http.HTTPStatusError as error:
+        if error.status == 403:
             raise ValueError(NEEDS_TRAINING_SERVICE) from error
         raise
     return response["organization_id"]
@@ -187,7 +177,7 @@ def download_experiment_info(experiment_id: str, output_dir: Path = Path("."), c
 
     folder = experiment_folder(output_dir, name, experiment_id)
     document = {"experiment": select_experiment_info(experiment), "run": run_info, "run_note": run_note}
-    path = write_json_file(folder / f"info-{sanitize_name(name)}.json", document)
+    path = save_json(folder / f"info-{sanitize_name(name)}.json", document)
     state = experiment.get("state")
     if run_info is None:
         user_logger.info(f"Saved info (state {state}, no run info) to {path}")
@@ -216,7 +206,7 @@ def download_experiment_metrics(experiment_id: str, output_dir: Path = Path(".")
             metrics[key] = _metric_history(tracked.mlflow_url, cfg, run_id, key)
 
     folder = experiment_folder(output_dir, tracked.name, tracked.experiment_id)
-    path = write_jsonl_file(
+    path = save_jsonl(
         folder / f"metrics-{sanitize_name(tracked.name)}.jsonl",
         ({"key": key, **point} for key, points in metrics.items() for point in points),
     )

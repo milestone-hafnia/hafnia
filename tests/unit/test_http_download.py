@@ -4,6 +4,7 @@ from typing import Dict, Optional
 from unittest.mock import patch
 
 import pytest
+import urllib3
 from rich.console import Console
 
 from hafnia import http
@@ -105,3 +106,10 @@ def test_progress_bar_is_drawn_on_the_given_console(tmp_path: Path) -> None:
     with patch("hafnia.http.urllib.request.urlopen", return_value=FakeResponse(b"x" * 2048)):
         http.download_file(URL, tmp_path, console=console)
     assert "Downloading 'model.zip'" in stream.getvalue()
+
+
+def test_status_error_is_an_http_error_with_message_and_status() -> None:
+    error = http.HTTPStatusError(404, "not here")
+    assert isinstance(error, urllib3.exceptions.HTTPError)
+    assert error.status == 404
+    assert str(error) == "Request failed with status 404: not here"

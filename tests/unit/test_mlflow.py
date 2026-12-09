@@ -135,10 +135,7 @@ def run_download(
 ) -> Path:
     pool = MagicMock()
     pool.request.side_effect = servers.request
-    with (
-        patch("hafnia.platform.mlflow.urllib3.PoolManager", return_value=pool),
-        patch("hafnia.http.urllib3.PoolManager", return_value=pool),
-    ):
+    with patch("hafnia.http.urllib3.PoolManager", return_value=pool):
         return function(EXP_ID, tmp_path, cfg=cfg)
 
 
@@ -172,7 +169,7 @@ def test_invalid_id_raises_before_any_request(cfg: Config, tmp_path: Path) -> No
     servers = FakeServers()
     pool = MagicMock()
     pool.request.side_effect = servers.request
-    with patch("hafnia.platform.mlflow.urllib3.PoolManager", return_value=pool):
+    with patch("hafnia.http.urllib3.PoolManager", return_value=pool):
         with pytest.raises(ValueError, match="not a valid experiment id"):
             mlflow.download_experiment_metrics("x' OR '1'='1", tmp_path, cfg=cfg)
     assert servers.requests == []
@@ -320,7 +317,7 @@ def test_info_invalid_id_raises_before_any_request(cfg: Config, tmp_path: Path) 
     servers = FakeServers()
     pool = MagicMock()
     pool.request.side_effect = servers.request
-    with patch("hafnia.platform.mlflow.urllib3.PoolManager", return_value=pool):
+    with patch("hafnia.http.urllib3.PoolManager", return_value=pool):
         with pytest.raises(ValueError, match="not a valid experiment id"):
             mlflow.download_experiment_info("nope", tmp_path, cfg=cfg)
     assert servers.requests == []

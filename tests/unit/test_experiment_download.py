@@ -4,8 +4,8 @@ from typing import Any, Callable, Dict, List, Optional
 from unittest.mock import ANY, MagicMock, patch
 
 import pytest
-import urllib3
 
+from hafnia import http as hafnia_http
 from hafnia.platform import experiment as exp
 from hafnia_cli.config import Config
 
@@ -106,7 +106,7 @@ def test_model_download_not_succeeded_raises_with_state(cfg: Config, tmp_path: P
 
 
 def test_model_download_succeeded_but_404_means_no_model(cfg: Config, tmp_path: Path) -> None:
-    error = urllib3.exceptions.HTTPError('Request failed with status 404: {"error": "File not found"}')
+    error = hafnia_http.HTTPStatusError(404, '{"error": "File not found"}')
     fetch, _ = fetch_router(model=error)
     with (
         patch("hafnia.platform.experiment.http.fetch", side_effect=fetch),
