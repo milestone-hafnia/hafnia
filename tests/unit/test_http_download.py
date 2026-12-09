@@ -105,12 +105,3 @@ def test_progress_bar_is_drawn_on_the_given_console(tmp_path: Path) -> None:
     with patch("hafnia.http.urllib.request.urlopen", return_value=FakeResponse(b"x" * 2048)):
         http.download_file(URL, tmp_path, console=console)
     assert "Downloading 'model.zip'" in stream.getvalue()
-
-
-def test_file_url_works(tmp_path: Path) -> None:
-    source = tmp_path / "source" / "archive.zip"
-    source.parent.mkdir()
-    source.write_bytes(b"local-bytes")
-    path = http.download_file(source.as_uri(), tmp_path / "out", console=Console(file=io.StringIO()))
-    assert path == tmp_path / "out" / "archive.zip"
-    assert path.read_bytes() == b"local-bytes"

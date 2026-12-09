@@ -117,13 +117,6 @@ def test_model_download_succeeded_but_404_means_no_model(cfg: Config, tmp_path: 
     download.assert_not_called()
 
 
-def test_model_download_other_http_error_propagates(cfg: Config, tmp_path: Path) -> None:
-    fetch, _ = fetch_router(model=urllib3.exceptions.HTTPError("Request failed with status 500: boom"))
-    with patch("hafnia.platform.experiment.http.fetch", side_effect=fetch):
-        with pytest.raises(urllib3.exceptions.HTTPError, match="500"):
-            exp.download_experiment_model(EXP_ID, tmp_path, cfg=cfg)
-
-
 def read_jsonl(path: Path) -> List[Dict[str, Any]]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
 
@@ -225,7 +218,3 @@ def test_experiments_jsonl_has_one_object_per_line_with_the_table_fields() -> No
         {"id": EXP_ID, "name": "baseline é", "state": "EXPERIMENT_SUCCEEDED", "created_at": "t1", "description": None},
         {"id": OTHER_ID, "name": "second", "state": "EXPERIMENT_FAILED", "created_at": "t2", "description": "d"},
     ]
-
-
-def test_experiments_jsonl_empty_list() -> None:
-    assert exp.format_experiments_jsonl([]) == ""

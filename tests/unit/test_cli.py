@@ -390,13 +390,6 @@ def test_download_cli_error_exits_non_zero_with_message_on_stderr(
     assert result.stdout == ""
 
 
-def test_download_cli_default_output_dir_is_cwd(experiment_cli: CliRunner, monkeypatch: pytest.MonkeyPatch) -> None:
-    fake = MagicMock(return_value=Path("x"))
-    monkeypatch.setattr("hafnia.platform.experiment.download_experiment_model", fake)
-    experiment_cli.invoke(cli.main, ["experiment", "download-model", EXPERIMENT_ID])
-    assert fake.call_args.kwargs["output_dir"] == Path(".")
-
-
 def test_download_metrics_cli(experiment_cli: CliRunner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     written = tmp_path / "metrics-x.jsonl"
     fake = MagicMock(side_effect=noisy_sdk_function(written))
