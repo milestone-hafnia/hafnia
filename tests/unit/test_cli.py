@@ -376,7 +376,7 @@ def test_download_logs_cli(experiment_cli: CliRunner, tmp_path: Path, monkeypatc
     assert "format" not in fake.call_args.kwargs
 
 
-@pytest.mark.parametrize("command", ["download-model", "download-logs", "download-metrics"])
+@pytest.mark.parametrize("command", ["download-model", "download-logs", "download-info", "download-metrics"])
 def test_download_commands_have_no_format_option(experiment_cli: CliRunner, command: str) -> None:
     result = experiment_cli.invoke(cli.main, ["experiment", command, EXPERIMENT_ID, "--format", "jsonl"])
     assert result.exit_code != 0
@@ -415,6 +415,28 @@ def test_download_metrics_cli(experiment_cli: CliRunner, tmp_path: Path, monkeyp
     assert fake.call_args.args[0] == EXPERIMENT_ID
     assert fake.call_args.kwargs["output_dir"] == tmp_path
     assert "format" not in fake.call_args.kwargs
+
+
+def test_download_info_cli(experiment_cli: CliRunner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    written = tmp_path / "info-x.json"
+    fake = MagicMock(side_effect=noisy_sdk_function(written))
+    monkeypatch.setattr("hafnia.platform.mlflow.download_experiment_info", fake)
+    result = experiment_cli.invoke(cli.main, ["experiment", "download-info", EXPERIMENT_ID, "-o", str(tmp_path)])
+    assert result.exit_code == 0, result.stderr
+    assert result.stdout.strip() == str(written)
+    assert "progress-line" in result.stderr and "progress-line" not in result.stdout
+    assert fake.call_args.args[0] == EXPERIMENT_ID
+    assert fake.call_args.kwargs["output_dir"] == tmp_path
+    assert "format" not in fake.call_args.kwargs
+
+
+def test_download_info_cli_error(experiment_cli: CliRunner, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = MagicMock(side_effect=ValueError("needs the Training service"))
+    monkeypatch.setattr("hafnia.platform.mlflow.download_experiment_info", fake)
+    result = experiment_cli.invoke(cli.main, ["experiment", "download-info", EXPERIMENT_ID])
+    assert result.exit_code != 0
+    assert "needs the Training service" in result.stderr
+    assert result.stdout == ""
 
 
 def test_download_metrics_cli_error(experiment_cli: CliRunner, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -1,6 +1,6 @@
 import json
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 from unittest.mock import MagicMock, patch
 from urllib.parse import parse_qs, urlparse
 
@@ -103,14 +103,23 @@ def point(key: str, step: int, value: float, timestamp: int) -> Dict:
     return {"key": key, "step": step, "value": value, "timestamp": timestamp}
 
 
-def run_download(servers: FakeServers, cfg: Config, tmp_path: Path) -> Path:
+def run_download(
+    servers: FakeServers,
+    cfg: Config,
+    tmp_path: Path,
+    function: Callable[..., Path] = mlflow.download_experiment_metrics,
+) -> Path:
     pool = MagicMock()
     pool.request.side_effect = servers.request
     with (
         patch("hafnia.platform.mlflow.urllib3.PoolManager", return_value=pool),
         patch("hafnia.http.urllib3.PoolManager", return_value=pool),
     ):
-        return mlflow.download_experiment_metrics(EXP_ID, tmp_path, cfg=cfg)
+        return function(EXP_ID, tmp_path, cfg=cfg)
+
+
+def run_info_download(servers: FakeServers, cfg: Config, tmp_path: Path) -> Path:
+    return run_download(servers, cfg, tmp_path, function=mlflow.download_experiment_info)
 
 
 def read_jsonl(path: Path) -> List[Dict[str, Any]]:
@@ -197,11 +206,11 @@ def test_headers_filters_and_paged_history(cfg: Config, tmp_path: Path) -> None:
     assert [p for p in points if p["key"] == "acc"] == [{"key": "acc", "step": 0, "value": 0.1, "timestamp": 5}]
 
 
-def test_run_info_is_a_separate_indented_json_file(cfg: Config, tmp_path: Path) -> None:
+def test_info_is_one_indented_json_file(cfg: Config, tmp_path: Path) -> None:
     servers = FakeServers(runs=[make_run(["loss"])], history={"loss": [[point("loss", 0, 1.0, 5)]]})
-    path = run_download(servers, cfg, tmp_path)
-    run_path = path.parent / "run-baseline.json"
-    text = run_path.read_text(encoding="utf-8")
+    path = run_info_download(servers, cfg, tmp_path)
+    assert path == tmp_path / f"baseline_{EXP_ID}" / "info-baseline.json"
+    text = path.read_text(encoding="utf-8")
     assert text.startswith('{\n  "')
     assert json.loads(text) == {
         "experiment_id": EXP_ID,
@@ -211,6 +220,46 @@ def test_run_info_is_a_separate_indented_json_file(cfg: Config, tmp_path: Path) 
         "end_time": 2000,
         "params": {"lr": "0.1", "epochs": "3"},
     }
+
+
+def test_info_does_not_request_metric_history(cfg: Config, tmp_path: Path) -> None:
+    servers = FakeServers(runs=[make_run(["loss", "acc"])])
+    run_info_download(servers, cfg, tmp_path)
+    assert not any(r["url"].endswith("/metrics/get-history") for r in servers.requests)
+    assert [p.name for p in (tmp_path / f"baseline_{EXP_ID}").iterdir()] == ["info-baseline.json"]
+
+
+def test_info_without_params(cfg: Config, tmp_path: Path) -> None:
+    run = make_run([])
+    run["data"]["params"] = []
+    path = run_info_download(FakeServers(runs=[run]), cfg, tmp_path)
+    assert json.loads(path.read_text(encoding="utf-8"))["params"] == {}
+
+
+def test_info_uses_the_same_lookup_and_errors(cfg: Config, tmp_path: Path) -> None:
+    servers = FakeServers(auth_status=403)
+    with pytest.raises(ValueError, match="Training service"):
+        run_info_download(servers, cfg, tmp_path)
+    assert servers.mlflow_requests == []
+    with pytest.raises(ValueError, match=rf"(?s)(?=.*{ORG_ID})(?=.*{EXP_ID})"):
+        run_info_download(FakeServers(runs=[]), cfg, tmp_path)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_info_invalid_id_raises_before_any_request(cfg: Config, tmp_path: Path) -> None:
+    servers = FakeServers()
+    pool = MagicMock()
+    pool.request.side_effect = servers.request
+    with patch("hafnia.platform.mlflow.urllib3.PoolManager", return_value=pool):
+        with pytest.raises(ValueError, match="not a valid experiment id"):
+            mlflow.download_experiment_info("nope", tmp_path, cfg=cfg)
+    assert servers.requests == []
+
+
+def test_metrics_write_only_the_points_file(cfg: Config, tmp_path: Path) -> None:
+    servers = FakeServers(runs=[make_run(["loss"])], history={"loss": [[point("loss", 0, 1.0, 5)]]})
+    path = run_download(servers, cfg, tmp_path)
+    assert [p.name for p in path.parent.iterdir()] == ["metrics-baseline.jsonl"]
 
 
 def test_points_file_is_one_sorted_point_per_line(cfg: Config, tmp_path: Path) -> None:
@@ -232,7 +281,7 @@ def test_points_file_is_one_sorted_point_per_line(cfg: Config, tmp_path: Path) -
 def test_run_without_metrics(cfg: Config, tmp_path: Path) -> None:
     path = run_download(FakeServers(runs=[make_run([])]), cfg, tmp_path)
     assert path.read_text(encoding="utf-8") == ""
-    assert json.loads((path.parent / "run-baseline.json").read_text(encoding="utf-8"))["mlflow_run_id"] == "run-abc"
+    assert [p.name for p in path.parent.iterdir()] == ["metrics-baseline.jsonl"]
 
 
 def test_summary_lists_last_value_of_each_metric() -> None:

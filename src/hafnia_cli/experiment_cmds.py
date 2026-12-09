@@ -110,14 +110,29 @@ def cmd_download_logs(cfg: Config, experiment_id: str, output_dir: Path) -> None
     run_download_command(lambda: download_experiment_logs(experiment_id, output_dir=output_dir, cfg=cfg))
 
 
+@experiment.command(name="download-info")
+@click.argument("experiment_id", type=str)
+@output_dir_option
+@click.pass_obj
+def cmd_download_info(cfg: Config, experiment_id: str, output_dir: Path) -> None:
+    """Download the run info and params (status, times, hyperparameters, hardware) of an experiment as JSON.
+
+    Prints the written file path. No metric history is downloaded; for that use download-metrics.
+    Needs an API key with the Training service. Set HAFNIA_MLFLOW_URL for platforms the SDK does not know.
+    """
+    from hafnia.platform.mlflow import download_experiment_info
+
+    run_download_command(lambda: download_experiment_info(experiment_id, output_dir=output_dir, cfg=cfg))
+
+
 @experiment.command(name="download-metrics")
 @click.argument("experiment_id", type=str)
 @output_dir_option
 @click.pass_obj
 def cmd_download_metrics(cfg: Config, experiment_id: str, output_dir: Path) -> None:
-    """Download the full metric history (JSON Lines) and the run info of an experiment.
+    """Download the full metric history of an experiment as JSON Lines. Prints the written file path.
 
-    Prints the path of the metrics file; the run info and params are in run-<name>.json next to it.
+    The run info and params are not included; for those use download-info.
     Needs an API key with the Training service. Set HAFNIA_MLFLOW_URL for platforms the SDK does not know.
     """
     from hafnia.platform.mlflow import download_experiment_metrics

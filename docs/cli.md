@@ -107,6 +107,7 @@ hafnia experiment environments
 hafnia experiment ls --format jsonl          # one JSON object per experiment (id, name, state, created_at, description)
 hafnia experiment download-model EXPERIMENT_ID [-o DIR]
 hafnia experiment download-logs EXPERIMENT_ID [-o DIR]
+hafnia experiment download-info EXPERIMENT_ID [-o DIR]
 hafnia experiment download-metrics EXPERIMENT_ID [-o DIR]
 ```
 | Option | Default | Description |
@@ -118,11 +119,13 @@ hafnia experiment download-metrics EXPERIMENT_ID [-o DIR]
   name is the one the platform assigns (`model-<experiment name>.<ext>`). A progress bar shows the transfer.
 - `download-logs` works for any state, including failed and running experiments, and fetches every record in time order
   into `logs-<experiment name>.jsonl` (one JSON object per line).
-- `download-metrics` reads the experiment's MLflow run. `metrics-<experiment name>.jsonl` holds the full, non-downsampled
-  history, one `{key, step, value, timestamp}` point per line; `run-<experiment name>.json` holds the run status, times
-  and params. It needs an API key that includes the Training service (the key you create for Training aaS). The tracking
-  service address is derived from the platform URL for production and staging; for any other platform set
-  `HAFNIA_MLFLOW_URL`.
+- `download-info` reads the experiment's MLflow run and writes `info-<experiment name>.json`: run status, start and
+  end time, and the params the trainer logged (hyperparameters, hardware). It downloads no metric history.
+- `download-metrics` writes `metrics-<experiment name>.jsonl`: the full, non-downsampled history of every metric, one
+  `{key, step, value, timestamp}` point per line. It does not include the run info; use `download-info` for that.
+- `download-info` and `download-metrics` need an API key that includes the Training service (the key you create for
+  Training aaS). The tracking service address is derived from the platform URL for production and staging; for any other
+  platform set `HAFNIA_MLFLOW_URL`.
 - The download commands print only the written file path on stdout (for metrics, the metrics file). Progress, a short
   summary and errors go to stderr and failures exit non-zero, so scripts can capture the path:
   `MODEL=$(hafnia experiment download-model <id>)`.

@@ -1,7 +1,7 @@
 import json
 import os
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, NamedTuple, Optional
 from urllib.parse import urlparse
 
 import urllib3
@@ -124,47 +124,73 @@ def _summary_of_last_values(metrics: Dict[str, List[Dict[str, Any]]]) -> str:
     return ", ".join(shown) + (f" (+{hidden} more)" if hidden > 0 else "")
 
 
-def download_experiment_metrics(experiment_id: str, output_dir: Path = Path("."), cfg: Optional[Config] = None) -> Path:
-    """Download the full metric history of an experiment from MLflow.
+class TrackedRun(NamedTuple):
+    experiment_id: str
+    name: str
+    mlflow_url: str
+    run: Dict
 
-    Writes `metrics-<name>.jsonl` (one `{key, step, value, timestamp}` point per line) and `run-<name>.json` (run info
-    and params) into `<output_dir>/<name>_<id>/` and returns the path of the points file.
-    """
-    cfg = cfg or Config()
+
+def _lookup_run(experiment_id: str, cfg: Config) -> TrackedRun:
+    """The lookup shared by `download_experiment_info` and `download_experiment_metrics` (design D11, D12)."""
     experiment_id = validate_experiment_id(experiment_id)
     mlflow_url = resolve_mlflow_url(cfg.platform_url)
     organization_id = _get_organization_id(cfg)
     name = get_experiment(experiment_id, cfg=cfg).get("name", "")
-
-    user_logger.info(f"Downloading metrics of experiment {experiment_id}")
     run = _find_run(mlflow_url, cfg, organization_id, experiment_id)
-    info, data = run["info"], run.get("data", {})
+    return TrackedRun(experiment_id, name, mlflow_url, run)
+
+
+def download_experiment_info(experiment_id: str, output_dir: Path = Path("."), cfg: Optional[Config] = None) -> Path:
+    """Download the MLflow run information and params of an experiment, without any metric history.
+
+    Writes `info-<name>.json` into `<output_dir>/<name>_<id>/` and returns its path.
+    """
+    cfg = cfg or Config()
+    user_logger.info(f"Downloading run info of experiment {experiment_id}")
+    with stderr_console().status("Looking up the tracked run"):
+        tracked = _lookup_run(experiment_id, cfg)
+    info, data = tracked.run["info"], tracked.run.get("data", {})
     run_info = {
-        "experiment_id": experiment_id,
+        "experiment_id": tracked.experiment_id,
         "mlflow_run_id": info["run_id"],
         "status": info.get("status"),
         "start_time": info.get("start_time"),
         "end_time": info.get("end_time"),
         "params": {param["key"]: param["value"] for param in data.get("params", [])},
     }
+    folder = experiment_folder(output_dir, tracked.name, tracked.experiment_id)
+    path = write_json_file(folder / f"info-{sanitize_name(tracked.name)}.json", run_info)
+    user_logger.info(f"Saved run info ({info.get('status')}, {len(run_info['params'])} params) to {path}")
+    return path
+
+
+def download_experiment_metrics(experiment_id: str, output_dir: Path = Path("."), cfg: Optional[Config] = None) -> Path:
+    """Download the full metric history of an experiment from MLflow.
+
+    Writes `metrics-<name>.jsonl` (one `{key, step, value, timestamp}` point per line) into
+    `<output_dir>/<name>_<id>/` and returns its path. The run info is `download_experiment_info`.
+    """
+    cfg = cfg or Config()
+    user_logger.info(f"Downloading metrics of experiment {experiment_id}")
+    with stderr_console().status("Looking up the tracked run"):
+        tracked = _lookup_run(experiment_id, cfg)
+    run_id = tracked.run["info"]["run_id"]
     metrics: Dict[str, List[Dict[str, Any]]] = {}
     with stderr_console().status("Reading metric history") as status:
-        for key in sorted({metric["key"] for metric in data.get("metrics", [])}):
+        for key in sorted({metric["key"] for metric in tracked.run.get("data", {}).get("metrics", [])}):
             status.update(f"Reading metric history: {key}")
-            metrics[key] = _metric_history(mlflow_url, cfg, info["run_id"], key)
+            metrics[key] = _metric_history(tracked.mlflow_url, cfg, run_id, key)
 
-    folder = experiment_folder(output_dir, name, experiment_id)
-    stem = sanitize_name(name)
-    points_path = write_jsonl_file(
-        folder / f"metrics-{stem}.jsonl",
+    folder = experiment_folder(output_dir, tracked.name, tracked.experiment_id)
+    path = write_jsonl_file(
+        folder / f"metrics-{sanitize_name(tracked.name)}.jsonl",
         ({"key": key, **point} for key, points in metrics.items() for point in points),
     )
-    run_path = write_json_file(folder / f"run-{stem}.json", run_info)
     n_points = sum(len(points) for points in metrics.values())
     user_logger.info(
-        f"Saved {n_points} points of {len(metrics)} metrics ({format_file_size(points_path.stat().st_size)}) "
-        f"to {points_path} and the run info to {run_path}"
+        f"Saved {n_points} points of {len(metrics)} metrics ({format_file_size(path.stat().st_size)}) to {path}"
     )
     if metrics:
         user_logger.info(f"Last values: {_summary_of_last_values(metrics)}")
-    return points_path
+    return path
