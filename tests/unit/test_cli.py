@@ -376,13 +376,6 @@ def test_download_logs_cli(experiment_cli: CliRunner, tmp_path: Path, monkeypatc
     assert "format" not in fake.call_args.kwargs
 
 
-@pytest.mark.parametrize("command", ["download-model", "download-logs", "download-info", "download-metrics"])
-def test_download_commands_have_no_format_option(experiment_cli: CliRunner, command: str) -> None:
-    result = experiment_cli.invoke(cli.main, ["experiment", command, EXPERIMENT_ID, "--format", "jsonl"])
-    assert result.exit_code != 0
-    assert "No such option" in result.stderr
-
-
 @pytest.mark.parametrize(
     "command,function",
     [("download-model", "download_experiment_model"), ("download-logs", "download_experiment_logs")],

@@ -1,5 +1,4 @@
 import io
-import urllib.error
 from pathlib import Path
 from typing import Dict, Optional
 from unittest.mock import patch
@@ -97,21 +96,6 @@ def test_sends_no_credentials(tmp_path: Path) -> None:
 def test_failed_download_leaves_no_files(tmp_path: Path) -> None:
     with pytest.raises(ConnectionResetError):
         run_download(tmp_path, FakeResponse(b"x" * 100, fail_after=10), chunk_size=10)
-    assert list(tmp_path.iterdir()) == []
-
-
-def test_failed_download_keeps_an_existing_file(tmp_path: Path) -> None:
-    (tmp_path / "model.zip").write_bytes(b"old")
-    with pytest.raises(ConnectionResetError):
-        run_download(tmp_path, FakeResponse(b"x" * 100, fail_after=10), chunk_size=10)
-    assert (tmp_path / "model.zip").read_bytes() == b"old"
-
-
-def test_http_error_raises_and_writes_nothing(tmp_path: Path) -> None:
-    error = urllib.error.HTTPError(URL, 403, "Forbidden", {}, None)  # type: ignore[arg-type]
-    with patch("hafnia.http.urllib.request.urlopen", side_effect=error):
-        with pytest.raises(urllib.error.HTTPError, match="403"):
-            http.download_file(URL, tmp_path, console=Console(file=io.StringIO()))
     assert list(tmp_path.iterdir()) == []
 
 

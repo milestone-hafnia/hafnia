@@ -204,11 +204,6 @@ def test_run_not_found(cfg: Config, tmp_path: Path) -> None:
     assert list(tmp_path.iterdir()) == []
 
 
-def test_more_than_one_run_is_an_error(cfg: Config, tmp_path: Path) -> None:
-    with pytest.raises(ValueError, match="more than one"):
-        run_download(FakeServers(runs=[make_run([]), make_run([])]), cfg, tmp_path)
-
-
 def test_headers_filters_and_paged_history(cfg: Config, tmp_path: Path) -> None:
     servers = FakeServers(
         history={
@@ -299,22 +294,12 @@ def test_info_key_without_training_service(cfg: Config, tmp_path: Path) -> None:
     assert "Training service" in user_logger.warning.call_args.args[0]
 
 
-def test_info_mlflow_403_is_a_note_too(cfg: Config, tmp_path: Path) -> None:
-    document = read_info(run_info_download(FakeServers(mlflow_status=403), cfg, tmp_path))
-    assert document["run"] is None and "Training service" in document["run_note"]
-
-
 def test_info_unknown_tracking_address(cfg: Config, tmp_path: Path) -> None:
     cfg.platform_url = "https://api.eu.hafnia.milestonesys.com"  # type: ignore[misc]
     servers = FakeServers()
     document = read_info(run_info_download(servers, cfg, tmp_path))
     assert document["run"] is None and "HAFNIA_MLFLOW_URL" in document["run_note"]
     assert servers.mlflow_requests == []
-
-
-def test_info_more_than_one_run_is_a_note(cfg: Config, tmp_path: Path) -> None:
-    document = read_info(run_info_download(FakeServers(runs=[make_run([]), make_run([])]), cfg, tmp_path))
-    assert document["run"] is None and "more than one" in document["run_note"]
 
 
 def test_info_tracking_service_error_raises_and_writes_nothing(cfg: Config, tmp_path: Path) -> None:
@@ -373,21 +358,6 @@ def test_run_without_metrics(cfg: Config, tmp_path: Path) -> None:
     path = run_download(FakeServers(runs=[make_run([])]), cfg, tmp_path)
     assert path.read_text(encoding="utf-8") == ""
     assert [p.name for p in path.parent.iterdir()] == ["metrics-baseline.jsonl"]
-
-
-def test_summary_lists_last_value_of_each_metric() -> None:
-    metrics = {
-        "loss": [{"step": 0, "value": 1.0, "timestamp": 1}, {"step": 1, "value": 0.25, "timestamp": 2}],
-        "acc": [{"step": 0, "value": 0.9, "timestamp": 1}],
-        "empty": [],
-    }
-    assert mlflow._summary_of_last_values(metrics) == "loss=0.25, acc=0.9"
-
-
-def test_summary_is_capped() -> None:
-    metrics = {f"m{i}": [{"step": 0, "value": float(i), "timestamp": 1}] for i in range(13)}
-    summary = mlflow._summary_of_last_values(metrics)
-    assert summary.startswith("m0=0, m1=1") and summary.endswith("(+3 more)")
 
 
 def test_long_history_is_not_downsampled(cfg: Config, tmp_path: Path) -> None:

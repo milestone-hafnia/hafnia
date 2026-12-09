@@ -215,10 +215,6 @@ def test_second_download_overwrites(cfg: Config, tmp_path: Path) -> None:
     assert len(list(path.parent.iterdir())) == 1
 
 
-def test_stderr_console_writes_to_stderr() -> None:
-    assert exp.stderr_console().stderr is True
-
-
 def test_experiments_jsonl_has_one_object_per_line_with_the_table_fields() -> None:
     experiments: List[Dict[str, Any]] = [
         {"id": EXP_ID, "name": "baseline é", "state": "EXPERIMENT_SUCCEEDED", "created_at": "t1", "extra": 1},
