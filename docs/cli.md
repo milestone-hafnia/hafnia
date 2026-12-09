@@ -104,24 +104,28 @@ hafnia experiment environments
 
 **Download results of an experiment**
 ```bash
+hafnia experiment ls --format jsonl          # one JSON object per experiment (id, name, state, created_at, description)
 hafnia experiment download-model EXPERIMENT_ID [-o DIR]
-hafnia experiment download-logs EXPERIMENT_ID [-o DIR] [--format pretty|jsonl]
-hafnia experiment download-metrics EXPERIMENT_ID [-o DIR] [--format pretty|jsonl]
+hafnia experiment download-logs EXPERIMENT_ID [-o DIR]
+hafnia experiment download-metrics EXPERIMENT_ID [-o DIR]
 ```
 | Option | Default | Description |
 |---|---|---|
 | `-o, --output-dir` | current directory | Files are written to `<output-dir>/<experiment name>_<experiment id>/`, so experiments with the same name never collide. Downloading again overwrites the files in that folder |
-| `--format` | `pretty` | `pretty`: indented JSON for humans (`.json`). `jsonl`: one compact JSON object per line for scripts and agents (`.jsonl`). Not available for `download-model` |
 
+- `ls --format jsonl` is how a script or an agent gets an `experiment_id`; the default `--format table` is for humans.
 - `download-model` works only for succeeded experiments; for any other state it fails and names the state. The file
-  name is the one the platform assigns (`model-<experiment name>.<ext>`).
-- `download-logs` works for any state, including failed and running experiments, and fetches every record in time order.
-- `download-metrics` reads the experiment's MLflow run (run status, params and the full, non-downsampled history of every
-  metric). It needs an API key that includes the Training service (the key you create for Training aaS). The tracking
+  name is the one the platform assigns (`model-<experiment name>.<ext>`). A progress bar shows the transfer.
+- `download-logs` works for any state, including failed and running experiments, and fetches every record in time order
+  into `logs-<experiment name>.jsonl` (one JSON object per line).
+- `download-metrics` reads the experiment's MLflow run. `metrics-<experiment name>.jsonl` holds the full, non-downsampled
+  history, one `{key, step, value, timestamp}` point per line; `run-<experiment name>.json` holds the run status, times
+  and params. It needs an API key that includes the Training service (the key you create for Training aaS). The tracking
   service address is derived from the platform URL for production and staging; for any other platform set
   `HAFNIA_MLFLOW_URL`.
-- The commands print only the written file path on stdout (progress and errors go to stderr and failures exit non-zero),
-  so scripts can capture the path: `MODEL=$(hafnia experiment download-model <id>)`.
+- The download commands print only the written file path on stdout (for metrics, the metrics file). Progress, a short
+  summary and errors go to stderr and failures exit non-zero, so scripts can capture the path:
+  `MODEL=$(hafnia experiment download-model <id>)`.
 - Not downloadable by design: the experiment outputs archive and checkpoints (closed by the platform for security, ENG-410)
   and MLflow artifacts. Writing to MLflow is not supported.
 

@@ -2,9 +2,11 @@ import json
 import re
 import uuid
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Literal, Optional
+from typing import Any, Dict, Iterable, List, Optional
 
 import urllib3
+from rich.console import Console
+from rich.filesize import decimal as format_file_size
 
 from hafnia import http
 from hafnia.log import user_logger
@@ -121,10 +123,10 @@ def pretty_print_experiments(experiments: List[Dict]) -> None:
     )
 
 
-OutputFormat = Literal["pretty", "jsonl"]
 EXPERIMENT_SUCCEEDED = "EXPERIMENT_SUCCEEDED"
 LOGS_PAGE_SIZE = 1000
 MAX_NAME_LENGTH = 100
+EXPERIMENT_JSONL_FIELDS = ("id", "name", "state", "created_at", "description")
 
 
 def validate_experiment_id(experiment_id: str) -> str:
@@ -145,20 +147,34 @@ def experiment_folder(output_dir: Path, name: str, experiment_id: str) -> Path:
     return Path(output_dir) / f"{sanitize_name(name)}_{experiment_id}"
 
 
-def write_output_file(folder: Path, stem: str, document: Any, lines: Iterable[Any], format: OutputFormat) -> Path:
-    """Writes `document` as indented JSON (pretty) or `lines` as one compact JSON object per line (jsonl)."""
-    if format not in ("pretty", "jsonl"):
-        raise ValueError(f"Unsupported format '{format}'. Use 'pretty' or 'jsonl'.")
-    folder.mkdir(parents=True, exist_ok=True)
-    if format == "pretty":
-        path = folder / f"{stem}.json"
-        content = json.dumps(document, indent=2, ensure_ascii=False)
-    else:
-        path = folder / f"{stem}.jsonl"
-        content = "".join(json.dumps(line, ensure_ascii=False) + "\n" for line in lines)
+def stderr_console() -> Console:
+    """Progress is drawn on stderr, so stdout stays free for the written path."""
+    return Console(stderr=True)
+
+
+def write_jsonl_file(path: Path, records: Iterable[Any]) -> Path:
+    """Writes one compact JSON object per line."""
+    path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w", encoding="utf-8", newline="\n") as file:
-        file.write(content)
+        for record in records:
+            file.write(json.dumps(record, ensure_ascii=False) + "\n")
     return path
+
+
+def write_json_file(path: Path, document: Any) -> Path:
+    """Writes one indented JSON document."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", encoding="utf-8", newline="\n") as file:
+        file.write(json.dumps(document, indent=2, ensure_ascii=False))
+    return path
+
+
+def format_experiments_jsonl(experiments: List[Dict]) -> str:
+    """One JSON object per experiment per line, with the fields of the experiment table."""
+    return "\n".join(
+        json.dumps({field: experiment.get(field) for field in EXPERIMENT_JSONL_FIELDS}, ensure_ascii=False)
+        for experiment in experiments
+    )
 
 
 def get_experiment(experiment_id: str, cfg: Optional[Config] = None) -> Dict:
@@ -188,16 +204,13 @@ def download_experiment_model(experiment_id: str, output_dir: Path = Path("."), 
         raise
     folder = experiment_folder(output_dir, experiment.get("name", ""), experiment_id)
     user_logger.info(f"Downloading model of experiment {experiment_id}")
-    return http.download_file(response["path"], folder)
+    path = http.download_file(response["path"], folder, console=stderr_console())
+    user_logger.info(f"Saved model ({format_file_size(path.stat().st_size)}) to {path}")
+    return path
 
 
-def download_experiment_logs(
-    experiment_id: str,
-    output_dir: Path = Path("."),
-    format: OutputFormat = "pretty",
-    cfg: Optional[Config] = None,
-) -> Path:
-    """Download all log records of an experiment (any state) into `<output_dir>/<name>_<id>/`."""
+def download_experiment_logs(experiment_id: str, output_dir: Path = Path("."), cfg: Optional[Config] = None) -> Path:
+    """Download all log records of an experiment (any state) as JSON Lines into `<output_dir>/<name>_<id>/`."""
     cfg = cfg or Config()
     experiment_id = validate_experiment_id(experiment_id)
     experiment = get_experiment(experiment_id, cfg=cfg)
@@ -208,12 +221,16 @@ def download_experiment_logs(
     records: List[Dict] = []
     params: Dict[str, Any] = {"order": "asc", "limit": LOGS_PAGE_SIZE}
     user_logger.info(f"Downloading logs of experiment {experiment_id}")
-    while True:
-        page = http.fetch(endpoint, headers=headers, params=params)
-        records.extend(page)  # type: ignore[arg-type]
-        if len(page) < LOGS_PAGE_SIZE:  # type: ignore[arg-type]
-            break
-        params = {"order": "asc", "limit": LOGS_PAGE_SIZE, "after": page[-1]["created_at"]}  # type: ignore[index]
+    with stderr_console().status("Downloading logs: 0 records") as status:
+        while True:
+            page = http.fetch(endpoint, headers=headers, params=params)
+            records.extend(page)  # type: ignore[arg-type]
+            status.update(f"Downloading logs: {len(records)} records")
+            if len(page) < LOGS_PAGE_SIZE:  # type: ignore[arg-type]
+                break
+            params = {"order": "asc", "limit": LOGS_PAGE_SIZE, "after": page[-1]["created_at"]}  # type: ignore[index]
 
     folder = experiment_folder(output_dir, name, experiment_id)
-    return write_output_file(folder, f"logs-{sanitize_name(name)}", records, records, format)
+    path = write_jsonl_file(folder / f"logs-{sanitize_name(name)}.jsonl", records)
+    user_logger.info(f"Saved {len(records)} log records ({format_file_size(path.stat().st_size)}) to {path}")
+    return path

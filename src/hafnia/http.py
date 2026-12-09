@@ -1,10 +1,23 @@
 import json
+import urllib.request
 from email.message import Message
 from pathlib import Path
 from typing import Dict, Optional, Union
 from urllib.parse import unquote, urlparse
 
 import urllib3
+from rich.console import Console
+from rich.progress import (
+    BarColumn,
+    DownloadColumn,
+    Progress,
+    TextColumn,
+    TimeElapsedColumn,
+    TimeRemainingColumn,
+    TransferSpeedColumn,
+)
+
+DOWNLOAD_TIMEOUT_SECONDS = 60
 
 
 def fetch(endpoint: str, headers: Dict, params: Optional[Dict] = None) -> Dict:
@@ -146,29 +159,50 @@ def _download_file_name(url: str, content_disposition: Optional[str]) -> str:
     return url_name or "download"
 
 
-def download_file(url: str, output_dir: Path) -> Path:
-    """Streams a file from a (presigned) URL into output_dir without sending any credentials.
+def download_file(
+    url: str,
+    output_dir: Path,
+    file_name: Optional[str] = None,
+    console: Optional[Console] = None,
+    chunk_size: int = 1024 * 1024,
+) -> Path:
+    """Streams a file from a URL into output_dir with a progress bar, without sending any credentials.
 
-    The file name comes from the Content-Disposition header, falling back to the last URL path segment.
+    The file name is `file_name` when given, otherwise the Content-Disposition header, otherwise the last URL path
+    segment. The file is written to `<name>.part` and only moved in place after a full download, so a failed download
+    leaves no partial file under the final name. `console` selects where the progress bar is drawn (default: stdout).
     """
     output_dir = Path(output_dir)
-    http = urllib3.PoolManager(retries=urllib3.Retry(3))
-    try:
-        response = http.request("GET", url, preload_content=False)
+    # 'urlopen' is used for the presigned https urls of the platform and the 'file://' urls of the unit tests
+    with urllib.request.urlopen(url, timeout=DOWNLOAD_TIMEOUT_SECONDS) as response:  # noqa: S310
+        name = (
+            Path(file_name).name if file_name else _download_file_name(url, response.headers.get("Content-Disposition"))
+        )
+        output_dir.mkdir(parents=True, exist_ok=True)
+        path_file = output_dir / name
+        path_partial_file = path_file.with_name(path_file.name + ".part")
+        content_length = response.headers.get("Content-Length")
+        total_bytes = int(content_length) if content_length is not None else None
+        progress_bar = Progress(
+            TextColumn("{task.description}"),
+            BarColumn(),
+            DownloadColumn(),
+            TransferSpeedColumn(),
+            TextColumn("ETA:"),
+            TimeRemainingColumn(),
+            TextColumn("| Elapsed:"),
+            TimeElapsedColumn(),
+            console=console,
+        )
         try:
-            if response.status != 200:
-                error_details = response.data.decode("utf-8", errors="replace")
-                raise urllib3.exceptions.HTTPError(f"Request failed with status {response.status}: {error_details}")
-            file_name = _download_file_name(url, response.headers.get("Content-Disposition"))
-            output_dir.mkdir(parents=True, exist_ok=True)
-            destination = output_dir / file_name
-            partial = destination.with_name(destination.name + ".part")
-            with open(partial, "wb") as file:
-                for chunk in response.stream(1024 * 1024):
+            with progress_bar as progress, path_partial_file.open("wb") as file:
+                task = progress.add_task(f"Downloading '{path_file.name}'", total=total_bytes)
+                for chunk in iter(lambda: response.read(chunk_size), b""):
                     file.write(chunk)
-            partial.replace(destination)
-            return destination
-        finally:
-            response.release_conn()
-    finally:
-        http.clear()
+                    progress.update(task, advance=len(chunk))
+        except BaseException:
+            path_partial_file.unlink(missing_ok=True)
+            raise
+
+    path_partial_file.replace(path_file)
+    return path_file

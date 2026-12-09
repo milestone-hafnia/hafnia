@@ -1,7 +1,7 @@
 import json
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
 
 import pytest
 import urllib3
@@ -84,9 +84,10 @@ def test_model_download_succeeded(cfg: Config, tmp_path: Path) -> None:
         patch("hafnia.platform.experiment.http.download_file") as download,
     ):
         download.return_value = tmp_path / "model-baseline.zip"
+        download.return_value.write_bytes(b"model")
         result = exp.download_experiment_model(EXP_ID, tmp_path, cfg=cfg)
     assert result == tmp_path / "model-baseline.zip"
-    download.assert_called_once_with("https://s3.test/model.zip?sig=1", tmp_path / f"baseline_{EXP_ID}")
+    download.assert_called_once_with("https://s3.test/model.zip?sig=1", tmp_path / f"baseline_{EXP_ID}", console=ANY)
     assert all(call["headers"] == {"Authorization": "ApiKey test:secret"} for call in calls)
 
 
@@ -123,6 +124,10 @@ def test_model_download_other_http_error_propagates(cfg: Config, tmp_path: Path)
             exp.download_experiment_model(EXP_ID, tmp_path, cfg=cfg)
 
 
+def read_jsonl(path: Path) -> List[Dict[str, Any]]:
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
 def make_records(count: int) -> List[Dict[str, Any]]:
     return [
         {"run_id": EXP_ID, "step": i, "raw_message": f"line {i}", "created_at": f"2026-01-01T00:00:00.{i:06d}+00:00"}
@@ -152,7 +157,7 @@ def test_logs_paginate_with_last_created_at(cfg: Config, tmp_path: Path) -> None
     assert seen[0] == {"order": "asc", "limit": 1000}
     assert seen[1]["after"] == records[999]["created_at"]
     assert seen[2]["after"] == records[1999]["created_at"]
-    assert json.loads(path.read_text(encoding="utf-8")) == records
+    assert read_jsonl(path) == records
 
 
 def test_logs_exactly_one_page_triggers_one_empty_request(cfg: Config, tmp_path: Path) -> None:
@@ -162,49 +167,39 @@ def test_logs_exactly_one_page_triggers_one_empty_request(cfg: Config, tmp_path:
     with patch("hafnia.platform.experiment.http.fetch", side_effect=fetch):
         path = exp.download_experiment_logs(EXP_ID, tmp_path, cfg=cfg)
     assert len(seen) == 2
-    assert len(json.loads(path.read_text(encoding="utf-8"))) == 1000
+    assert len(read_jsonl(path)) == 1000
 
 
 def test_logs_work_for_non_succeeded_state(cfg: Config, tmp_path: Path) -> None:
     fetch, _ = fetch_router(state="EXPERIMENT_FAILED", logs=make_records(3))
     with patch("hafnia.platform.experiment.http.fetch", side_effect=fetch):
         path = exp.download_experiment_logs(EXP_ID, tmp_path, cfg=cfg)
-    assert len(json.loads(path.read_text(encoding="utf-8"))) == 3
+    assert len(read_jsonl(path)) == 3
 
 
-def test_logs_pretty_format(cfg: Config, tmp_path: Path) -> None:
+def test_logs_are_written_as_jsonl(cfg: Config, tmp_path: Path) -> None:
     records = make_records(2)
     fetch, _ = fetch_router(logs=records)
     with patch("hafnia.platform.experiment.http.fetch", side_effect=fetch):
-        path = exp.download_experiment_logs(EXP_ID, tmp_path, format="pretty", cfg=cfg)
-    assert path == tmp_path / f"baseline_{EXP_ID}" / "logs-baseline.json"
-    assert path.read_text(encoding="utf-8") == json.dumps(records, indent=2)
-
-
-def test_logs_jsonl_format(cfg: Config, tmp_path: Path) -> None:
-    records = make_records(2)
-    fetch, _ = fetch_router(logs=records)
-    with patch("hafnia.platform.experiment.http.fetch", side_effect=fetch):
-        path = exp.download_experiment_logs(EXP_ID, tmp_path, format="jsonl", cfg=cfg)
-    assert path.name == "logs-baseline.jsonl"
+        path = exp.download_experiment_logs(EXP_ID, tmp_path, cfg=cfg)
+    assert path == tmp_path / f"baseline_{EXP_ID}" / "logs-baseline.jsonl"
     lines = path.read_text(encoding="utf-8").splitlines()
-    assert [json.loads(line) for line in lines] == records
+    assert len(lines) == 2
+    assert lines == [json.dumps(record) for record in records]
 
 
 def test_logs_empty(cfg: Config, tmp_path: Path) -> None:
     fetch, _ = fetch_router(logs=[])
     with patch("hafnia.platform.experiment.http.fetch", side_effect=fetch):
-        pretty = exp.download_experiment_logs(EXP_ID, tmp_path, format="pretty", cfg=cfg)
-        jsonl = exp.download_experiment_logs(EXP_ID, tmp_path, format="jsonl", cfg=cfg)
-    assert pretty.read_text(encoding="utf-8") == "[]"
-    assert jsonl.read_text(encoding="utf-8") == ""
+        path = exp.download_experiment_logs(EXP_ID, tmp_path, cfg=cfg)
+    assert path.read_text(encoding="utf-8") == ""
 
 
 def test_logs_file_name_uses_sanitized_name(cfg: Config, tmp_path: Path) -> None:
     fetch, _ = fetch_router(name=UNSAFE_NAME, logs=[])
     with patch("hafnia.platform.experiment.http.fetch", side_effect=fetch):
         path = exp.download_experiment_logs(EXP_ID, tmp_path, cfg=cfg)
-    assert path == tmp_path / f"run__50____test_{EXP_ID}" / "logs-run__50____test.json"
+    assert path == tmp_path / f"run__50____test_{EXP_ID}" / "logs-run__50____test.jsonl"
 
 
 def test_same_name_experiments_get_separate_folders(tmp_path: Path) -> None:
@@ -216,5 +211,25 @@ def test_second_download_overwrites(cfg: Config, tmp_path: Path) -> None:
         exp.download_experiment_logs(EXP_ID, tmp_path, cfg=cfg)
     with patch("hafnia.platform.experiment.http.fetch", side_effect=fetch_router(logs=make_records(1))[0]):
         path = exp.download_experiment_logs(EXP_ID, tmp_path, cfg=cfg)
-    assert len(json.loads(path.read_text(encoding="utf-8"))) == 1
+    assert len(read_jsonl(path)) == 1
     assert len(list(path.parent.iterdir())) == 1
+
+
+def test_stderr_console_writes_to_stderr() -> None:
+    assert exp.stderr_console().stderr is True
+
+
+def test_experiments_jsonl_has_one_object_per_line_with_the_table_fields() -> None:
+    experiments: List[Dict[str, Any]] = [
+        {"id": EXP_ID, "name": "baseline é", "state": "EXPERIMENT_SUCCEEDED", "created_at": "t1", "extra": 1},
+        {"id": OTHER_ID, "name": "second", "state": "EXPERIMENT_FAILED", "created_at": "t2", "description": "d"},
+    ]
+    lines = exp.format_experiments_jsonl(experiments).splitlines()
+    assert [json.loads(line) for line in lines] == [
+        {"id": EXP_ID, "name": "baseline é", "state": "EXPERIMENT_SUCCEEDED", "created_at": "t1", "description": None},
+        {"id": OTHER_ID, "name": "second", "state": "EXPERIMENT_FAILED", "created_at": "t2", "description": "d"},
+    ]
+
+
+def test_experiments_jsonl_empty_list() -> None:
+    assert exp.format_experiments_jsonl([]) == ""

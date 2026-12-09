@@ -18,21 +18,10 @@ visibility ('0=not labeled', '1=labeled but not visible', '2=labeled and visible
 import hashlib
 import shutil
 import textwrap
-import urllib.request
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
-
-from rich.progress import (
-    BarColumn,
-    DownloadColumn,
-    Progress,
-    TextColumn,
-    TimeElapsedColumn,
-    TimeRemainingColumn,
-    TransferSpeedColumn,
-)
 
 from hafnia import utils
 from hafnia.dataset.dataset_names import SplitName
@@ -40,6 +29,7 @@ from hafnia.dataset.format_conversions.format_coco import (
     CocoSplitPaths,
     from_coco_dataset_by_split_definitions,
 )
+from hafnia.http import download_file
 from hafnia.log import user_logger
 
 if TYPE_CHECKING:  # Using 'TYPE_CHECKING' to avoid circular imports during type checking
@@ -57,7 +47,6 @@ URL_ANNOTATIONS = f"{URL_BUCKET}/annotations"
 FOLDER_NAME_ARCHIVES = ".archives"
 # Timeout for the socket operations of a download. The COCO archives are large, so the timeout is
 # applied per read and not to the download as a whole.
-DOWNLOAD_TIMEOUT_SECONDS = 60
 
 
 @dataclass(frozen=True)
@@ -291,7 +280,8 @@ def download_and_extract_coco_archive(
     if path_archive.exists():
         user_logger.info(f"Using already downloaded archive: '{path_archive}'")
     else:
-        download_file(url=archive.url, path_file=path_archive)
+        user_logger.info(f"Downloading '{archive.url}' to '{path_archive}'")
+        download_file(url=archive.url, output_dir=path_archive.parent, file_name=path_archive.name)
         if not is_matching_md5(path_archive, md5=archive.md5):
             path_archive.unlink()
             raise ValueError(
@@ -332,38 +322,6 @@ def is_matching_md5(path_file: Path, md5: Optional[str], chunk_size: int = 1024 
         for chunk in iter(lambda: file.read(chunk_size), b""):
             file_hash.update(chunk)
     return file_hash.hexdigest() == md5
-
-
-def download_file(url: str, path_file: Path, chunk_size: int = 1024 * 1024) -> Path:
-    """Download a file with a progress bar. The file is only moved in place after a full download."""
-    path_file.parent.mkdir(parents=True, exist_ok=True)
-    path_partial_file = path_file.with_suffix(path_file.suffix + ".part")
-    path_partial_file.unlink(missing_ok=True)
-
-    user_logger.info(f"Downloading '{url}' to '{path_file}'")
-    progress_bar = Progress(
-        TextColumn("{task.description}"),
-        BarColumn(),
-        DownloadColumn(),
-        TransferSpeedColumn(),
-        TextColumn("ETA:"),
-        TimeRemainingColumn(),
-        TextColumn("| Elapsed:"),
-        TimeElapsedColumn(),
-    )
-    # 'urlopen' is used with the public COCO dataset urls and the 'file://' urls of the unit tests
-    with urllib.request.urlopen(url, timeout=DOWNLOAD_TIMEOUT_SECONDS) as response:  # noqa: S310
-        content_length = response.headers.get("Content-Length")
-        total_bytes = int(content_length) if content_length is not None else None
-        with progress_bar as progress, path_partial_file.open("wb") as file:
-            task = progress.add_task(f"Downloading '{path_file.name}'", total=total_bytes)
-            for chunk in iter(lambda: response.read(chunk_size), b""):
-                file.write(chunk)
-                progress.update(task, advance=len(chunk))
-
-    path_file.unlink(missing_ok=True)
-    path_partial_file.rename(path_file)
-    return path_file
 
 
 def extract_archive(path_archive: Path, path_output: Path) -> Path:

@@ -25,11 +25,28 @@ def experiment() -> None:
     help="Ordering of listed experiments.",
 )
 @click.option("-s", "--search", type=str, default=None, help="Search term to filter experiments by name.")
+@click.option(
+    "--format",
+    "output_format",
+    type=click.Choice(["table", "jsonl"]),
+    default="table",
+    show_default=True,
+    help="table: for humans. jsonl: one JSON object per experiment per line (id, name, state, created_at, "
+    "description) for scripts and agents.",
+)
 @click.pass_obj
-def cmd_list_experiments(cfg: Config, limit: int, ordering: str, search: Optional[str] = None) -> None:
+def cmd_list_experiments(
+    cfg: Config, limit: int, ordering: str, output_format: str, search: Optional[str] = None
+) -> None:
     """List available experiments on the Hafnia platform."""
-    from hafnia.platform.experiment import get_experiments, pretty_print_experiments
+    from hafnia.platform.experiment import format_experiments_jsonl, get_experiments, pretty_print_experiments
 
+    if output_format == "jsonl":
+        with logging_to_stderr():
+            experiments = get_experiments(cfg=cfg, limit=limit, ordering=ordering, search=search)
+        if experiments:
+            click.echo(format_experiments_jsonl(experiments))
+        return
     experiments = get_experiments(cfg=cfg, limit=limit, ordering=ordering, search=search)
     pretty_print_experiments(experiments)
 
@@ -49,12 +66,14 @@ def logging_to_stderr() -> Iterator[None]:
 
 
 def run_download_command(download: Callable[[], Path]) -> None:
+    from urllib.error import URLError
+
     from urllib3.exceptions import HTTPError
 
     try:
         with logging_to_stderr():
             path = download()
-    except (ValueError, HTTPError) as error:
+    except (ValueError, HTTPError, URLError) as error:
         raise click.ClickException(str(error)) from error
     click.echo(path)
 
@@ -66,14 +85,6 @@ output_dir_option = click.option(
     default=Path("."),
     show_default="current directory",
     help="Directory to write into. Files go to <output-dir>/<experiment name>_<experiment id>/.",
-)
-format_option = click.option(
-    "--format",
-    "output_format",
-    type=click.Choice(["pretty", "jsonl"]),
-    default="pretty",
-    show_default=True,
-    help="pretty: indented JSON for humans. jsonl: one compact JSON object per line for scripts and agents.",
 )
 
 
@@ -91,32 +102,27 @@ def cmd_download_model(cfg: Config, experiment_id: str, output_dir: Path) -> Non
 @experiment.command(name="download-logs")
 @click.argument("experiment_id", type=str)
 @output_dir_option
-@format_option
 @click.pass_obj
-def cmd_download_logs(cfg: Config, experiment_id: str, output_dir: Path, output_format: str) -> None:
-    """Download all logs of an experiment, in any state. Prints the written file path."""
+def cmd_download_logs(cfg: Config, experiment_id: str, output_dir: Path) -> None:
+    """Download all logs of an experiment (JSON Lines), in any state. Prints the written file path."""
     from hafnia.platform.experiment import download_experiment_logs
 
-    run_download_command(
-        lambda: download_experiment_logs(experiment_id, output_dir=output_dir, format=output_format, cfg=cfg)  # type: ignore[arg-type]
-    )
+    run_download_command(lambda: download_experiment_logs(experiment_id, output_dir=output_dir, cfg=cfg))
 
 
 @experiment.command(name="download-metrics")
 @click.argument("experiment_id", type=str)
 @output_dir_option
-@format_option
 @click.pass_obj
-def cmd_download_metrics(cfg: Config, experiment_id: str, output_dir: Path, output_format: str) -> None:
-    """Download run info, params and full metric history of an experiment. Prints the written file path.
+def cmd_download_metrics(cfg: Config, experiment_id: str, output_dir: Path) -> None:
+    """Download the full metric history (JSON Lines) and the run info of an experiment.
 
+    Prints the path of the metrics file; the run info and params are in run-<name>.json next to it.
     Needs an API key with the Training service. Set HAFNIA_MLFLOW_URL for platforms the SDK does not know.
     """
     from hafnia.platform.mlflow import download_experiment_metrics
 
-    run_download_command(
-        lambda: download_experiment_metrics(experiment_id, output_dir=output_dir, format=output_format, cfg=cfg)  # type: ignore[arg-type]
-    )
+    run_download_command(lambda: download_experiment_metrics(experiment_id, output_dir=output_dir, cfg=cfg))
 
 
 @experiment.command(name="environments")

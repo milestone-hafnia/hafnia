@@ -103,14 +103,18 @@ def point(key: str, step: int, value: float, timestamp: int) -> Dict:
     return {"key": key, "step": step, "value": value, "timestamp": timestamp}
 
 
-def run_download(servers: FakeServers, cfg: Config, tmp_path: Path, fmt: str = "pretty") -> Path:
+def run_download(servers: FakeServers, cfg: Config, tmp_path: Path) -> Path:
     pool = MagicMock()
     pool.request.side_effect = servers.request
     with (
         patch("hafnia.platform.mlflow.urllib3.PoolManager", return_value=pool),
         patch("hafnia.http.urllib3.PoolManager", return_value=pool),
     ):
-        return mlflow.download_experiment_metrics(EXP_ID, tmp_path, format=fmt, cfg=cfg)  # type: ignore[arg-type]
+        return mlflow.download_experiment_metrics(EXP_ID, tmp_path, cfg=cfg)
+
+
+def read_jsonl(path: Path) -> List[Dict[str, Any]]:
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
 
 
 def test_url_override_wins(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -180,7 +184,7 @@ def test_headers_filters_and_paged_history(cfg: Config, tmp_path: Path) -> None:
         }
     )
     path = run_download(servers, cfg, tmp_path)
-    assert path == tmp_path / f"baseline_{EXP_ID}" / "metrics-baseline.json"
+    assert path == tmp_path / f"baseline_{EXP_ID}" / "metrics-baseline.jsonl"
     assert all(r["headers"]["Authorization"] == API_KEY for r in servers.requests)
     runs_search = next(r for r in servers.requests if r["url"].endswith("/runs/search"))
     assert runs_search["body"]["filter"] == f"tags.organization_id = '{ORG_ID}' AND run_name = '{EXP_ID}'"
@@ -188,15 +192,16 @@ def test_headers_filters_and_paged_history(cfg: Config, tmp_path: Path) -> None:
     assert exp_search["body"]["filter"] == f"name = '{ORG_ID}'"
     loss_pages = [r for r in servers.mlflow_requests if "loss" in json.dumps(r["fields"]) + r["url"]]
     assert len(loss_pages) == 2
-    document = json.loads(path.read_text(encoding="utf-8"))
-    assert [p["step"] for p in document["metrics"]["loss"]] == [0, 1, 2]
-    assert document["metrics"]["acc"] == [{"step": 0, "value": 0.1, "timestamp": 5}]
+    points = read_jsonl(path)
+    assert [p["step"] for p in points if p["key"] == "loss"] == [0, 1, 2]
+    assert [p for p in points if p["key"] == "acc"] == [{"key": "acc", "step": 0, "value": 0.1, "timestamp": 5}]
 
 
-def test_pretty_shape(cfg: Config, tmp_path: Path) -> None:
+def test_run_info_is_a_separate_indented_json_file(cfg: Config, tmp_path: Path) -> None:
     servers = FakeServers(runs=[make_run(["loss"])], history={"loss": [[point("loss", 0, 1.0, 5)]]})
     path = run_download(servers, cfg, tmp_path)
-    text = path.read_text(encoding="utf-8")
+    run_path = path.parent / "run-baseline.json"
+    text = run_path.read_text(encoding="utf-8")
     assert text.startswith('{\n  "')
     assert json.loads(text) == {
         "experiment_id": EXP_ID,
@@ -205,23 +210,19 @@ def test_pretty_shape(cfg: Config, tmp_path: Path) -> None:
         "start_time": 1000,
         "end_time": 2000,
         "params": {"lr": "0.1", "epochs": "3"},
-        "metrics": {"loss": [{"step": 0, "value": 1.0, "timestamp": 5}]},
     }
 
 
-def test_jsonl_shape(cfg: Config, tmp_path: Path) -> None:
+def test_points_file_is_one_sorted_point_per_line(cfg: Config, tmp_path: Path) -> None:
     servers = FakeServers(
         history={
             "loss": [[point("loss", 1, 0.9, 10), point("loss", 0, 1.0, 5)]],
             "acc": [[point("acc", 0, 0.1, 5)]],
         }
     )
-    path = run_download(servers, cfg, tmp_path, fmt="jsonl")
+    path = run_download(servers, cfg, tmp_path)
     assert path.name == "metrics-baseline.jsonl"
-    lines = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
-    assert lines[0]["mlflow_run_id"] == "run-abc" and lines[0]["params"] == {"lr": "0.1", "epochs": "3"}
-    assert "metrics" not in lines[0]
-    assert lines[1:] == [
+    assert read_jsonl(path) == [
         {"key": "acc", "step": 0, "value": 0.1, "timestamp": 5},
         {"key": "loss", "step": 0, "value": 1.0, "timestamp": 5},
         {"key": "loss", "step": 1, "value": 0.9, "timestamp": 10},
@@ -229,11 +230,24 @@ def test_jsonl_shape(cfg: Config, tmp_path: Path) -> None:
 
 
 def test_run_without_metrics(cfg: Config, tmp_path: Path) -> None:
-    servers = FakeServers(runs=[make_run([])])
-    pretty = run_download(servers, cfg, tmp_path)
-    assert json.loads(pretty.read_text(encoding="utf-8"))["metrics"] == {}
-    jsonl = run_download(servers, cfg, tmp_path, fmt="jsonl")
-    assert len(jsonl.read_text(encoding="utf-8").splitlines()) == 1
+    path = run_download(FakeServers(runs=[make_run([])]), cfg, tmp_path)
+    assert path.read_text(encoding="utf-8") == ""
+    assert json.loads((path.parent / "run-baseline.json").read_text(encoding="utf-8"))["mlflow_run_id"] == "run-abc"
+
+
+def test_summary_lists_last_value_of_each_metric() -> None:
+    metrics = {
+        "loss": [{"step": 0, "value": 1.0, "timestamp": 1}, {"step": 1, "value": 0.25, "timestamp": 2}],
+        "acc": [{"step": 0, "value": 0.9, "timestamp": 1}],
+        "empty": [],
+    }
+    assert mlflow._summary_of_last_values(metrics) == "loss=0.25, acc=0.9"
+
+
+def test_summary_is_capped() -> None:
+    metrics = {f"m{i}": [{"step": 0, "value": float(i), "timestamp": 1}] for i in range(13)}
+    summary = mlflow._summary_of_last_values(metrics)
+    assert summary.startswith("m0=0, m1=1") and summary.endswith("(+3 more)")
 
 
 def test_long_history_is_not_downsampled(cfg: Config, tmp_path: Path) -> None:
@@ -242,4 +256,4 @@ def test_long_history_is_not_downsampled(cfg: Config, tmp_path: Path) -> None:
     ]
     servers = FakeServers(runs=[make_run(["loss"])], history={"loss": pages})
     path = run_download(servers, cfg, tmp_path)
-    assert len(json.loads(path.read_text(encoding="utf-8"))["metrics"]["loss"]) == 15000
+    assert len(read_jsonl(path)) == 15000

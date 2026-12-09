@@ -5,16 +5,18 @@ from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
 import urllib3
+from rich.filesize import decimal as format_file_size
 
 from hafnia import http
 from hafnia.log import user_logger
 from hafnia.platform.experiment import (
-    OutputFormat,
     experiment_folder,
     get_experiment,
     sanitize_name,
+    stderr_console,
     validate_experiment_id,
-    write_output_file,
+    write_json_file,
+    write_jsonl_file,
 )
 from hafnia_cli.config import Config
 
@@ -25,6 +27,7 @@ MLFLOW_URL_BY_PLATFORM_HOST = {
 }
 MLFLOW_API = "/api/2.0/mlflow"
 HISTORY_PAGE_SIZE = 25000
+MAX_METRICS_IN_SUMMARY = 10
 NEEDS_TRAINING_SERVICE = (
     "Your API key is not allowed to read tracking results. Create an API key that includes the Training service "
     "(Training aaS) and configure it with 'hafnia configure'."
@@ -113,13 +116,20 @@ def _metric_history(mlflow_url: str, cfg: Config, run_id: str, metric_key: str) 
     return sorted(points, key=lambda p: (p["step"], p["timestamp"]))
 
 
-def download_experiment_metrics(
-    experiment_id: str,
-    output_dir: Path = Path("."),
-    format: OutputFormat = "pretty",
-    cfg: Optional[Config] = None,
-) -> Path:
-    """Download run info, params and the full metric history of an experiment from MLflow."""
+def _summary_of_last_values(metrics: Dict[str, List[Dict[str, Any]]]) -> str:
+    """'loss=0.12, acc=0.93' with the last value of each metric (the first few metrics only)."""
+    last_values = [f"{key}={points[-1]['value']:.6g}" for key, points in metrics.items() if points]
+    shown = last_values[:MAX_METRICS_IN_SUMMARY]
+    hidden = len(last_values) - len(shown)
+    return ", ".join(shown) + (f" (+{hidden} more)" if hidden > 0 else "")
+
+
+def download_experiment_metrics(experiment_id: str, output_dir: Path = Path("."), cfg: Optional[Config] = None) -> Path:
+    """Download the full metric history of an experiment from MLflow.
+
+    Writes `metrics-<name>.jsonl` (one `{key, step, value, timestamp}` point per line) and `run-<name>.json` (run info
+    and params) into `<output_dir>/<name>_<id>/` and returns the path of the points file.
+    """
     cfg = cfg or Config()
     experiment_id = validate_experiment_id(experiment_id)
     mlflow_url = resolve_mlflow_url(cfg.platform_url)
@@ -137,11 +147,24 @@ def download_experiment_metrics(
         "end_time": info.get("end_time"),
         "params": {param["key"]: param["value"] for param in data.get("params", [])},
     }
-    metrics = {
-        key: _metric_history(mlflow_url, cfg, info["run_id"], key)
-        for key in sorted({metric["key"] for metric in data.get("metrics", [])})
-    }
+    metrics: Dict[str, List[Dict[str, Any]]] = {}
+    with stderr_console().status("Reading metric history") as status:
+        for key in sorted({metric["key"] for metric in data.get("metrics", [])}):
+            status.update(f"Reading metric history: {key}")
+            metrics[key] = _metric_history(mlflow_url, cfg, info["run_id"], key)
 
-    lines = [run_info] + [{"key": key, **point} for key, points in metrics.items() for point in points]
     folder = experiment_folder(output_dir, name, experiment_id)
-    return write_output_file(folder, f"metrics-{sanitize_name(name)}", {**run_info, "metrics": metrics}, lines, format)
+    stem = sanitize_name(name)
+    points_path = write_jsonl_file(
+        folder / f"metrics-{stem}.jsonl",
+        ({"key": key, **point} for key, points in metrics.items() for point in points),
+    )
+    run_path = write_json_file(folder / f"run-{stem}.json", run_info)
+    n_points = sum(len(points) for points in metrics.values())
+    user_logger.info(
+        f"Saved {n_points} points of {len(metrics)} metrics ({format_file_size(points_path.stat().st_size)}) "
+        f"to {points_path} and the run info to {run_path}"
+    )
+    if metrics:
+        user_logger.info(f"Last values: {_summary_of_last_values(metrics)}")
+    return points_path

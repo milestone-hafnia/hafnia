@@ -363,30 +363,24 @@ def test_download_model_cli(experiment_cli: CliRunner, tmp_path: Path, monkeypat
     assert fake.call_args.kwargs["output_dir"] == tmp_path
 
 
-def test_download_logs_cli_format_default_and_passthrough(
-    experiment_cli: CliRunner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    command = "download-logs"
-    written = tmp_path / "logs-x.json"
+def test_download_logs_cli(experiment_cli: CliRunner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    written = tmp_path / "logs-x.jsonl"
     fake = MagicMock(side_effect=noisy_sdk_function(written))
     monkeypatch.setattr("hafnia.platform.experiment.download_experiment_logs", fake)
-
-    result = experiment_cli.invoke(cli.main, ["experiment", command, EXPERIMENT_ID, "-o", str(tmp_path)])
+    result = experiment_cli.invoke(cli.main, ["experiment", "download-logs", EXPERIMENT_ID, "-o", str(tmp_path)])
     assert result.exit_code == 0, result.stderr
     assert result.stdout.strip() == str(written)
     assert "progress-line" in result.stderr and "progress-line" not in result.stdout
-    assert fake.call_args.kwargs["format"] == "pretty"
-
-    result = experiment_cli.invoke(
-        cli.main, ["experiment", command, EXPERIMENT_ID, "-o", str(tmp_path), "--format", "jsonl"]
-    )
-    assert result.exit_code == 0, result.stderr
-    assert fake.call_args.kwargs["format"] == "jsonl"
+    assert fake.call_args.args[0] == EXPERIMENT_ID
+    assert fake.call_args.kwargs["output_dir"] == tmp_path
+    assert "format" not in fake.call_args.kwargs
 
 
-def test_download_logs_cli_rejects_unknown_format(experiment_cli: CliRunner, tmp_path: Path) -> None:
-    result = experiment_cli.invoke(cli.main, ["experiment", "download-logs", EXPERIMENT_ID, "--format", "csv"])
+@pytest.mark.parametrize("command", ["download-model", "download-logs", "download-metrics"])
+def test_download_commands_have_no_format_option(experiment_cli: CliRunner, command: str) -> None:
+    result = experiment_cli.invoke(cli.main, ["experiment", command, EXPERIMENT_ID, "--format", "jsonl"])
     assert result.exit_code != 0
+    assert "No such option" in result.stderr
 
 
 @pytest.mark.parametrize(
@@ -411,7 +405,7 @@ def test_download_cli_default_output_dir_is_cwd(experiment_cli: CliRunner, monke
 
 
 def test_download_metrics_cli(experiment_cli: CliRunner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    written = tmp_path / "metrics-x.json"
+    written = tmp_path / "metrics-x.jsonl"
     fake = MagicMock(side_effect=noisy_sdk_function(written))
     monkeypatch.setattr("hafnia.platform.mlflow.download_experiment_metrics", fake)
     result = experiment_cli.invoke(cli.main, ["experiment", "download-metrics", EXPERIMENT_ID, "-o", str(tmp_path)])
@@ -420,10 +414,7 @@ def test_download_metrics_cli(experiment_cli: CliRunner, tmp_path: Path, monkeyp
     assert "progress-line" in result.stderr
     assert fake.call_args.args[0] == EXPERIMENT_ID
     assert fake.call_args.kwargs["output_dir"] == tmp_path
-    assert fake.call_args.kwargs["format"] == "pretty"
-
-    experiment_cli.invoke(cli.main, ["experiment", "download-metrics", EXPERIMENT_ID, "--format", "jsonl"])
-    assert fake.call_args.kwargs["format"] == "jsonl"
+    assert "format" not in fake.call_args.kwargs
 
 
 def test_download_metrics_cli_error(experiment_cli: CliRunner, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -432,4 +423,47 @@ def test_download_metrics_cli_error(experiment_cli: CliRunner, monkeypatch: pyte
     result = experiment_cli.invoke(cli.main, ["experiment", "download-metrics", EXPERIMENT_ID])
     assert result.exit_code != 0
     assert "needs the Training service" in result.stderr
+    assert result.stdout == ""
+
+
+LS_EXPERIMENTS = [
+    {"id": EXPERIMENT_ID, "name": "baseline", "state": "EXPERIMENT_SUCCEEDED", "created_at": "t1", "description": ""},
+    {"id": "7a1b2c3d-0000-4000-8000-000000000001", "name": "b", "state": "EXPERIMENT_FAILED", "created_at": "t2"},
+]
+
+
+def test_experiment_ls_jsonl_prints_only_json_lines_on_stdout(
+    experiment_cli: CliRunner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    from hafnia.log import user_logger
+
+    def fake_get_experiments(*args, **kwargs):
+        user_logger.info("timed-line")
+        return LS_EXPERIMENTS
+
+    monkeypatch.setattr("hafnia.platform.experiment.get_experiments", fake_get_experiments)
+    result = experiment_cli.invoke(cli.main, ["experiment", "ls", "--format", "jsonl"])
+    assert result.exit_code == 0, result.stderr
+    assert "timed-line" in result.stderr and "timed-line" not in result.stdout
+    ids = [json.loads(line)["id"] for line in result.stdout.splitlines()]
+    assert ids == [e["id"] for e in LS_EXPERIMENTS]
+
+
+def test_experiment_ls_default_is_the_table(experiment_cli: CliRunner, monkeypatch: pytest.MonkeyPatch) -> None:
+    table = MagicMock()
+    monkeypatch.setattr("hafnia.platform.experiment.get_experiments", MagicMock(return_value=LS_EXPERIMENTS))
+    monkeypatch.setattr("hafnia.platform.experiment.pretty_print_experiments", table)
+    result = experiment_cli.invoke(cli.main, ["experiment", "ls"])
+    assert result.exit_code == 0, result.stderr
+    table.assert_called_once_with(LS_EXPERIMENTS)
+
+
+def test_experiment_ls_jsonl_without_experiments_prints_nothing(
+    experiment_cli: CliRunner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("hafnia.platform.experiment.get_experiments", MagicMock(return_value=[]))
+    result = experiment_cli.invoke(cli.main, ["experiment", "ls", "--format", "jsonl"])
+    assert result.exit_code == 0, result.stderr
     assert result.stdout == ""
