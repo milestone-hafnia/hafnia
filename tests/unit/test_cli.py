@@ -1,6 +1,7 @@
 import subprocess
 from pathlib import Path
 from typing import Dict
+from unittest.mock import MagicMock
 from zipfile import ZipFile
 
 import pytest
@@ -328,3 +329,151 @@ class TestBlockedTrainerPackageFiles:
         assert result.exit_code == 0, result.output
         assert "tests/test_train.py" in docker_context_files
         assert "scripts/train.py" in docker_context_files
+
+
+EXPERIMENT_ID = "5e454c0d-fdf1-4d1f-9732-771d7fecd28e"
+
+
+@pytest.fixture
+def experiment_cli(cli_runner: CliRunner, config_with_profiles: Config, monkeypatch: pytest.MonkeyPatch) -> CliRunner:
+    monkeypatch.setattr("hafnia_cli.__main__.Config", lambda *args, **kwargs: config_with_profiles)
+    return cli_runner
+
+
+def noisy_sdk_function(written_path: Path):
+    """Stands in for an SDK download function that reports progress through user_logger."""
+    from hafnia.log import user_logger
+
+    def fake(*args, **kwargs) -> Path:
+        user_logger.info("progress-line")
+        return written_path
+
+    return fake
+
+
+def test_download_model_cli(experiment_cli: CliRunner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    written = tmp_path / "model-x.zip"
+    fake = MagicMock(side_effect=noisy_sdk_function(written))
+    monkeypatch.setattr("hafnia.platform.experiment.download_experiment_model", fake)
+    result = experiment_cli.invoke(cli.main, ["experiment", "download-model", EXPERIMENT_ID, "-o", str(tmp_path)])
+    assert result.exit_code == 0, result.stderr
+    assert result.stdout.strip() == str(written)
+    assert "progress-line" in result.stderr
+    assert fake.call_args.args[0] == EXPERIMENT_ID
+    assert fake.call_args.kwargs["output_dir"] == tmp_path
+
+
+def test_download_logs_cli(experiment_cli: CliRunner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    written = tmp_path / "logs-x.jsonl"
+    fake = MagicMock(side_effect=noisy_sdk_function(written))
+    monkeypatch.setattr("hafnia.platform.experiment.download_experiment_logs", fake)
+    result = experiment_cli.invoke(cli.main, ["experiment", "download-logs", EXPERIMENT_ID, "-o", str(tmp_path)])
+    assert result.exit_code == 0, result.stderr
+    assert result.stdout.strip() == str(written)
+    assert "progress-line" in result.stderr and "progress-line" not in result.stdout
+    assert fake.call_args.args[0] == EXPERIMENT_ID
+    assert fake.call_args.kwargs["output_dir"] == tmp_path
+    assert "format" not in fake.call_args.kwargs
+
+
+@pytest.mark.parametrize(
+    "command,function",
+    [("download-model", "download_experiment_model"), ("download-logs", "download_experiment_logs")],
+)
+def test_download_cli_error_exits_non_zero_with_message_on_stderr(
+    experiment_cli: CliRunner, monkeypatch: pytest.MonkeyPatch, command: str, function: str
+) -> None:
+    monkeypatch.setattr(f"hafnia.platform.experiment.{function}", MagicMock(side_effect=ValueError("state is FAILED")))
+    result = experiment_cli.invoke(cli.main, ["experiment", command, EXPERIMENT_ID])
+    assert result.exit_code != 0
+    assert "state is FAILED" in result.stderr
+    assert result.stdout == ""
+
+
+def test_download_metrics_cli(experiment_cli: CliRunner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    written = tmp_path / "metrics-x.jsonl"
+    fake = MagicMock(side_effect=noisy_sdk_function(written))
+    monkeypatch.setattr("hafnia.platform.mlflow.download_experiment_metrics", fake)
+    result = experiment_cli.invoke(cli.main, ["experiment", "download-metrics", EXPERIMENT_ID, "-o", str(tmp_path)])
+    assert result.exit_code == 0, result.stderr
+    assert result.stdout.strip() == str(written)
+    assert "progress-line" in result.stderr
+    assert fake.call_args.args[0] == EXPERIMENT_ID
+    assert fake.call_args.kwargs["output_dir"] == tmp_path
+    assert "format" not in fake.call_args.kwargs
+
+
+def test_download_info_cli(experiment_cli: CliRunner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    written = tmp_path / "info-x.json"
+    fake = MagicMock(side_effect=noisy_sdk_function(written))
+    monkeypatch.setattr("hafnia.platform.mlflow.download_experiment_info", fake)
+    result = experiment_cli.invoke(cli.main, ["experiment", "download-info", EXPERIMENT_ID, "-o", str(tmp_path)])
+    assert result.exit_code == 0, result.stderr
+    assert result.stdout.strip() == str(written)
+    assert "progress-line" in result.stderr and "progress-line" not in result.stdout
+    assert fake.call_args.args[0] == EXPERIMENT_ID
+    assert fake.call_args.kwargs["output_dir"] == tmp_path
+    assert "format" not in fake.call_args.kwargs
+
+
+def test_download_info_cli_error(experiment_cli: CliRunner, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = MagicMock(side_effect=ValueError("needs the Training service"))
+    monkeypatch.setattr("hafnia.platform.mlflow.download_experiment_info", fake)
+    result = experiment_cli.invoke(cli.main, ["experiment", "download-info", EXPERIMENT_ID])
+    assert result.exit_code != 0
+    assert "needs the Training service" in result.stderr
+    assert result.stdout == ""
+
+
+def test_download_metrics_cli_error(experiment_cli: CliRunner, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = MagicMock(side_effect=ValueError("needs the Training service"))
+    monkeypatch.setattr("hafnia.platform.mlflow.download_experiment_metrics", fake)
+    result = experiment_cli.invoke(cli.main, ["experiment", "download-metrics", EXPERIMENT_ID])
+    assert result.exit_code != 0
+    assert "needs the Training service" in result.stderr
+    assert result.stdout == ""
+
+
+LS_EXPERIMENTS = [
+    {"id": EXPERIMENT_ID, "name": "baseline", "state": "EXPERIMENT_SUCCEEDED", "created_at": "t1", "description": ""},
+    {"id": "7a1b2c3d-0000-4000-8000-000000000001", "name": "b", "state": "EXPERIMENT_FAILED", "created_at": "t2"},
+]
+
+
+def test_experiment_ls_jsonl_prints_only_json_lines_on_stdout(
+    experiment_cli: CliRunner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    from hafnia.log import user_logger
+
+    def fake_get_experiments(*args, **kwargs):
+        user_logger.info("timed-line")
+        return LS_EXPERIMENTS
+
+    monkeypatch.setattr("hafnia.platform.experiment.get_experiments", fake_get_experiments)
+    result = experiment_cli.invoke(cli.main, ["experiment", "ls", "--format", "jsonl"])
+    assert result.exit_code == 0, result.stderr
+    assert "timed-line" in result.stderr and "timed-line" not in result.stdout
+    ids = [json.loads(line)["id"] for line in result.stdout.splitlines()]
+    assert ids == [e["id"] for e in LS_EXPERIMENTS]
+
+
+def test_experiment_ls_default_is_the_table(experiment_cli: CliRunner, monkeypatch: pytest.MonkeyPatch) -> None:
+    table = MagicMock()
+    monkeypatch.setattr("hafnia.platform.experiment.get_experiments", MagicMock(return_value=LS_EXPERIMENTS))
+    monkeypatch.setattr("hafnia.platform.experiment.pretty_print_experiments", table)
+    result = experiment_cli.invoke(cli.main, ["experiment", "ls"])
+    assert result.exit_code == 0, result.stderr
+    table.assert_called_once_with(LS_EXPERIMENTS)
+
+
+@pytest.mark.parametrize("error", [ConnectionResetError("reset"), PermissionError("denied"), OSError("disk full")])
+def test_download_cli_oserror_exits_with_short_message(
+    experiment_cli: CliRunner, monkeypatch: pytest.MonkeyPatch, error: OSError
+) -> None:
+    monkeypatch.setattr("hafnia.platform.experiment.download_experiment_model", MagicMock(side_effect=error))
+    result = experiment_cli.invoke(cli.main, ["experiment", "download-model", EXPERIMENT_ID])
+    assert result.exit_code == 1
+    assert str(error) in result.stderr
+    assert "Traceback" not in result.stderr

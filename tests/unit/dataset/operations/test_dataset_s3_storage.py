@@ -108,10 +108,11 @@ def test_local_path_from_remote_path(
 
 def test_local_path_from_remote_path_raises_conditions(tmp_path: Path):
     # 1) Build a path_data so long that even hash + suffix won't fit under MAX_PATH_LENGTH.
+    # The folder is never created: local_path_from_remote_path only builds strings, and creating a path
+    # this long fails on Windows without long-path support.
     deep = tmp_path
     while len(deep.absolute().as_posix()) < MAX_PATH_LENGTH:
         deep = deep / ("d" * 20)
-    deep.mkdir(parents=True, exist_ok=True)
 
     long_remote = f"s3://bucket/{'q' * 300}/image.jpg"
     with pytest.raises(ValueError, match="exceeds MAX_PATH_LENGTH"):

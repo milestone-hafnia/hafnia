@@ -1,8 +1,33 @@
 import json
+import os
+import tempfile
+import urllib.request
+from email.message import Message
 from pathlib import Path
 from typing import Dict, Optional, Union
+from urllib.parse import unquote, urlparse
 
 import urllib3
+from rich.console import Console
+from rich.progress import (
+    BarColumn,
+    DownloadColumn,
+    Progress,
+    TextColumn,
+    TimeElapsedColumn,
+    TimeRemainingColumn,
+    TransferSpeedColumn,
+)
+
+DOWNLOAD_TIMEOUT_SECONDS = 60
+
+
+class HTTPStatusError(urllib3.exceptions.HTTPError):
+    """A non-success response. Still an `urllib3.exceptions.HTTPError` with the same message, plus the status code."""
+
+    def __init__(self, status: int, details: str) -> None:
+        super().__init__(f"Request failed with status {status}: {details}")
+        self.status = status
 
 
 def fetch(endpoint: str, headers: Dict, params: Optional[Dict] = None) -> Dict:
@@ -25,7 +50,7 @@ def fetch(endpoint: str, headers: Dict, params: Optional[Dict] = None) -> Dict:
         response = http.request("GET", endpoint, fields=params, headers=headers)
         if response.status != 200:
             error_details = response.data.decode("utf-8")
-            raise urllib3.exceptions.HTTPError(f"Request failed with status {response.status}: {error_details}")
+            raise HTTPStatusError(response.status, error_details)
 
         return json.loads(response.data.decode("utf-8"))
     finally:
@@ -77,7 +102,7 @@ def post(endpoint: str, headers: Dict, data: Union[Path, Dict, bytes, str], mult
 
         if response.status not in (200, 201):
             error_details = response.data.decode("utf-8")
-            raise urllib3.exceptions.HTTPError(f"Request failed with status {response.status}: {error_details}")
+            raise HTTPStatusError(response.status, error_details)
 
         return json.loads(response.data.decode("utf-8"))
     finally:
@@ -112,7 +137,7 @@ def patch(endpoint: str, headers: Dict, data: Union[Dict, bytes, str], multipart
 
         if response.status not in (200, 202):
             error_details = response.data.decode("utf-8")
-            raise urllib3.exceptions.HTTPError(f"Request failed with status {response.status}: {error_details}")
+            raise HTTPStatusError(response.status, error_details)
 
         return json.loads(response.data.decode("utf-8"))
     finally:
@@ -127,7 +152,75 @@ def delete(endpoint: str, headers: Dict) -> Dict:
 
         if response.status not in (200, 204):
             error_details = response.data.decode("utf-8")
-            raise urllib3.exceptions.HTTPError(f"Request failed with status {response.status}: {error_details}")
+            raise HTTPStatusError(response.status, error_details)
         return json.loads(response.data.decode("utf-8")) if response.data else {}
     finally:
         http.clear()
+
+
+def _download_file_name(url: str, content_disposition: Optional[str]) -> str:
+    if content_disposition:
+        message = Message()
+        message["Content-Disposition"] = content_disposition
+        name = message.get_filename()
+        if name and Path(name).name:
+            return Path(name).name
+    url_name = Path(unquote(urlparse(url).path)).name
+    return url_name or "download"
+
+
+def download_file(
+    url: str,
+    output_dir: Path,
+    file_name: Optional[str] = None,
+    console: Optional[Console] = None,
+    chunk_size: int = 1024 * 1024,
+) -> Path:
+    """Streams a file from a URL into output_dir with a progress bar, without sending any credentials.
+
+    The file name is `file_name` when given, otherwise the Content-Disposition header, otherwise the last URL path
+    segment. The file is written to a unique `<name>.*.part` file and only moved in place after a complete download (length checked against Content-Length), so a failed download
+    leaves no partial file under the final name. `console` selects where the progress bar is drawn (default: stdout).
+    """
+    output_dir = Path(output_dir)
+    # 'urlopen' is used for the presigned https urls of the platform and the 'file://' urls of the unit tests
+    with urllib.request.urlopen(url, timeout=DOWNLOAD_TIMEOUT_SECONDS) as response:  # noqa: S310
+        name = (
+            Path(file_name).name if file_name else _download_file_name(url, response.headers.get("Content-Disposition"))
+        )
+        output_dir.mkdir(parents=True, exist_ok=True)
+        path_file = output_dir / name
+        content_length = response.headers.get("Content-Length")
+        total_bytes = int(content_length) if content_length is not None else None
+        progress_bar = Progress(
+            TextColumn("{task.description}"),
+            BarColumn(),
+            DownloadColumn(),
+            TransferSpeedColumn(),
+            TextColumn("ETA:"),
+            TimeRemainingColumn(),
+            TextColumn("| Elapsed:"),
+            TimeElapsedColumn(),
+            console=console,
+        )
+        # A unique temporary file per call, so concurrent downloads to the same destination never share a file.
+        descriptor, partial_name = tempfile.mkstemp(dir=output_dir, prefix=f"{name}.", suffix=".part")
+        path_partial_file = Path(partial_name)
+        try:
+            received_bytes = 0
+            with progress_bar as progress, os.fdopen(descriptor, "wb") as file:
+                task = progress.add_task(f"Downloading '{path_file.name}'", total=total_bytes)
+                for chunk in iter(lambda: response.read(chunk_size), b""):
+                    file.write(chunk)
+                    received_bytes += len(chunk)
+                    progress.update(task, advance=len(chunk))
+            if total_bytes is not None and received_bytes != total_bytes:
+                raise OSError(
+                    f"Incomplete download of '{path_file.name}': got {received_bytes} of {total_bytes} bytes."
+                )
+            path_partial_file.replace(path_file)
+        except BaseException:
+            path_partial_file.unlink(missing_ok=True)
+            raise
+
+    return path_file
