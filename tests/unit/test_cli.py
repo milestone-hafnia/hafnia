@@ -466,3 +466,14 @@ def test_experiment_ls_default_is_the_table(experiment_cli: CliRunner, monkeypat
     result = experiment_cli.invoke(cli.main, ["experiment", "ls"])
     assert result.exit_code == 0, result.stderr
     table.assert_called_once_with(LS_EXPERIMENTS)
+
+
+@pytest.mark.parametrize("error", [ConnectionResetError("reset"), PermissionError("denied"), OSError("disk full")])
+def test_download_cli_oserror_exits_with_short_message(
+    experiment_cli: CliRunner, monkeypatch: pytest.MonkeyPatch, error: OSError
+) -> None:
+    monkeypatch.setattr("hafnia.platform.experiment.download_experiment_model", MagicMock(side_effect=error))
+    result = experiment_cli.invoke(cli.main, ["experiment", "download-model", EXPERIMENT_ID])
+    assert result.exit_code == 1
+    assert str(error) in result.stderr
+    assert "Traceback" not in result.stderr

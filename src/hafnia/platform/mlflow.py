@@ -32,6 +32,13 @@ NEEDS_TRAINING_SERVICE = (
 )
 
 
+class RunUnavailableError(ValueError):
+    """The tracked run cannot be used (no run, no Training service, unknown tracking address).
+
+    Other failures, such as an invalid JSON body from a service, are not this error and propagate.
+    """
+
+
 def resolve_mlflow_url(platform_url: str) -> str:
     override = os.getenv(MLFLOW_URL_ENV_VAR)
     if override:
@@ -39,7 +46,9 @@ def resolve_mlflow_url(platform_url: str) -> str:
     host = urlparse(platform_url).hostname or ""
     if host in MLFLOW_URL_BY_PLATFORM_HOST:
         return MLFLOW_URL_BY_PLATFORM_HOST[host]
-    raise ValueError(f"The tracking service address for '{platform_url}' is unknown. Set {MLFLOW_URL_ENV_VAR}.")
+    raise RunUnavailableError(
+        f"The tracking service address for '{platform_url}' is unknown. Set {MLFLOW_URL_ENV_VAR}."
+    )
 
 
 def _request(method: str, url: str, api_key: str, params: Optional[Dict] = None, body: Optional[Dict] = None) -> Dict:
@@ -51,7 +60,7 @@ def _request(method: str, url: str, api_key: str, params: Optional[Dict] = None,
         return http.fetch(url, headers=headers, params=params)
     except http.HTTPStatusError as error:
         if error.status == 403:
-            raise ValueError(NEEDS_TRAINING_SERVICE) from error
+            raise RunUnavailableError(NEEDS_TRAINING_SERVICE) from error
         raise
 
 
@@ -60,7 +69,7 @@ def _get_organization_id(cfg: Config) -> str:
         response = http.fetch(f"{cfg.platform_url}/training-authentication", headers={"Authorization": cfg.api_key})
     except http.HTTPStatusError as error:
         if error.status == 403:
-            raise ValueError(NEEDS_TRAINING_SERVICE) from error
+            raise RunUnavailableError(NEEDS_TRAINING_SERVICE) from error
         raise
     return response["organization_id"]
 
@@ -71,7 +80,7 @@ def _find_run(mlflow_url: str, cfg: Config, organization_id: str, experiment_id:
         "The experiment may have failed before training started."
     )
     if "'" in organization_id:
-        raise ValueError(f"Unexpected organization id '{organization_id}'.")
+        raise RunUnavailableError(f"Unexpected organization id '{organization_id}'.")
     experiments = _request(
         "POST",
         f"{mlflow_url}{MLFLOW_API}/experiments/search",
@@ -79,7 +88,7 @@ def _find_run(mlflow_url: str, cfg: Config, organization_id: str, experiment_id:
         body={"filter": f"name = '{organization_id}'", "max_results": 1},
     ).get("experiments", [])
     if not experiments:
-        raise ValueError(not_found)
+        raise RunUnavailableError(not_found)
     runs = _request(
         "POST",
         f"{mlflow_url}{MLFLOW_API}/runs/search",
@@ -91,9 +100,9 @@ def _find_run(mlflow_url: str, cfg: Config, organization_id: str, experiment_id:
         },
     ).get("runs", [])
     if not runs:
-        raise ValueError(not_found)
+        raise RunUnavailableError(not_found)
     if len(runs) > 1:
-        raise ValueError(f"Found more than one tracked run for experiment {experiment_id}; cannot pick one.")
+        raise RunUnavailableError(f"Found more than one tracked run for experiment {experiment_id}; cannot pick one.")
     return runs[0]
 
 
@@ -111,8 +120,11 @@ def _metric_history(mlflow_url: str, cfg: Config, run_id: str, metric_key: str) 
 
 
 def _summary_of_last_values(metrics: Dict[str, List[Dict[str, Any]]]) -> str:
-    """'loss=0.12, acc=0.93' with the last value of each metric (the first few metrics only)."""
-    last_values = [f"{key}={points[-1]['value']:.6g}" for key, points in metrics.items() if points]
+    """'loss=0.12, acc=0.93' with the last value of each metric (the first few metrics only).
+
+    MLflow's REST JSON writes non-finite values as strings ('NaN', 'Infinity'); float() reads those.
+    """
+    last_values = [f"{key}={float(points[-1]['value']):.6g}" for key, points in metrics.items() if points]
     shown = last_values[:MAX_METRICS_IN_SUMMARY]
     hidden = len(last_values) - len(shown)
     return ", ".join(shown) + (f" (+{hidden} more)" if hidden > 0 else "")
@@ -126,7 +138,7 @@ class TrackedRun(NamedTuple):
 
 
 def _find_tracked_run(experiment_id: str, cfg: Config) -> Tuple[str, Dict]:
-    """(tracking service url, MLflow run) of an experiment. Raises ValueError when the run cannot be reached or found."""
+    """(tracking service url, MLflow run) of an experiment. Raises RunUnavailableError when the run cannot be reached or found."""
     mlflow_url = resolve_mlflow_url(cfg.platform_url)
     organization_id = _get_organization_id(cfg)
     return mlflow_url, _find_run(mlflow_url, cfg, organization_id, experiment_id)
@@ -171,7 +183,7 @@ def download_experiment_info(experiment_id: str, output_dir: Path = Path("."), c
         with stderr_console().status("Looking up the tracked run"):
             _, run = _find_tracked_run(experiment_id, cfg)
         run_info = _run_info(run)
-    except ValueError as error:
+    except RunUnavailableError as error:
         run_note = str(error)
         user_logger.warning(f"No run info in the file: {run_note}")
 

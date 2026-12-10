@@ -113,3 +113,12 @@ def test_status_error_is_an_http_error_with_message_and_status() -> None:
     assert isinstance(error, urllib3.exceptions.HTTPError)
     assert error.status == 404
     assert str(error) == "Request failed with status 404: not here"
+
+
+def test_truncated_download_keeps_existing_file_and_leaves_no_partial(tmp_path: Path) -> None:
+    (tmp_path / "model.zip").write_bytes(b"valid-old-model")
+    response = FakeResponse(b"short", {"Content-Length": "100"})
+    with pytest.raises(OSError, match="Incomplete download"):
+        run_download(tmp_path, response, file_name="model.zip")
+    assert (tmp_path / "model.zip").read_bytes() == b"valid-old-model"
+    assert [p.name for p in tmp_path.iterdir()] == ["model.zip"]

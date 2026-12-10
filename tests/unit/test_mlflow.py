@@ -1,6 +1,6 @@
 import json
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Union
 from unittest.mock import MagicMock, patch
 from urllib.parse import parse_qs, urlparse
 
@@ -123,7 +123,7 @@ def make_run(metric_keys: List[str]) -> Dict:
     }
 
 
-def point(key: str, step: int, value: float, timestamp: int) -> Dict:
+def point(key: str, step: int, value: Union[float, str], timestamp: int) -> Dict:
     return {"key": key, "step": step, "value": value, "timestamp": timestamp}
 
 
@@ -364,3 +364,35 @@ def test_long_history_is_not_downsampled(cfg: Config, tmp_path: Path) -> None:
     servers = FakeServers(runs=[make_run(["loss"])], history={"loss": pages})
     path = run_download(servers, cfg, tmp_path)
     assert len(read_jsonl(path)) == 15000
+
+
+def test_non_finite_last_values_do_not_fail_the_download(cfg: Config, tmp_path: Path) -> None:
+    # MLflow's REST JSON writes non-finite metric values as strings.
+    servers = FakeServers(
+        runs=[make_run(["loss", "acc"])],
+        history={"loss": [[point("loss", 0, "NaN", 5)]], "acc": [[point("acc", 0, "Infinity", 5)]]},
+    )
+    path = run_download(servers, cfg, tmp_path)
+    assert {p["value"] for p in read_jsonl(path)} == {"NaN", "Infinity"}
+    assert mlflow._summary_of_last_values({"loss": [{"value": "NaN"}], "acc": [{"value": "-Infinity"}]}) == (
+        "loss=nan, acc=-inf"
+    )
+
+
+def test_info_invalid_json_from_tracking_service_raises_and_keeps_existing_file(cfg: Config, tmp_path: Path) -> None:
+    first = run_info_download(FakeServers(), cfg, tmp_path)
+    before = first.read_bytes()
+    servers = FakeServers()
+    original = servers.request
+
+    def bad_json(method: str, url: str, **kwargs: Any) -> Any:
+        response = original(method, url, **kwargs)
+        if url.startswith(MLFLOW):
+            response.data = b"<html>gateway</html>"
+        return response
+
+    servers.request = bad_json  # type: ignore[method-assign]
+    with pytest.raises(ValueError) as error:
+        run_info_download(servers, cfg, tmp_path)
+    assert not isinstance(error.value, mlflow.RunUnavailableError)
+    assert first.read_bytes() == before

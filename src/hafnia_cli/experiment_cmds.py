@@ -66,14 +66,12 @@ def logging_to_stderr() -> Iterator[None]:
 
 
 def run_download_command(download: Callable[[], Path]) -> None:
-    from urllib.error import URLError
-
     from urllib3.exceptions import HTTPError
 
     try:
         with logging_to_stderr():
             path = download()
-    except (ValueError, HTTPError, URLError) as error:
+    except (ValueError, HTTPError, OSError) as error:  # OSError covers URLError, resets, disk errors
         raise click.ClickException(str(error)) from error
     click.echo(path)
 

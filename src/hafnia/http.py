@@ -1,4 +1,6 @@
 import json
+import os
+import tempfile
 import urllib.request
 from email.message import Message
 from pathlib import Path
@@ -177,7 +179,7 @@ def download_file(
     """Streams a file from a URL into output_dir with a progress bar, without sending any credentials.
 
     The file name is `file_name` when given, otherwise the Content-Disposition header, otherwise the last URL path
-    segment. The file is written to `<name>.part` and only moved in place after a full download, so a failed download
+    segment. The file is written to a unique `<name>.*.part` file and only moved in place after a complete download (length checked against Content-Length), so a failed download
     leaves no partial file under the final name. `console` selects where the progress bar is drawn (default: stdout).
     """
     output_dir = Path(output_dir)
@@ -188,7 +190,6 @@ def download_file(
         )
         output_dir.mkdir(parents=True, exist_ok=True)
         path_file = output_dir / name
-        path_partial_file = path_file.with_name(path_file.name + ".part")
         content_length = response.headers.get("Content-Length")
         total_bytes = int(content_length) if content_length is not None else None
         progress_bar = Progress(
@@ -202,15 +203,24 @@ def download_file(
             TimeElapsedColumn(),
             console=console,
         )
+        # A unique temporary file per call, so concurrent downloads to the same destination never share a file.
+        descriptor, partial_name = tempfile.mkstemp(dir=output_dir, prefix=f"{name}.", suffix=".part")
+        path_partial_file = Path(partial_name)
         try:
-            with progress_bar as progress, path_partial_file.open("wb") as file:
+            received_bytes = 0
+            with progress_bar as progress, os.fdopen(descriptor, "wb") as file:
                 task = progress.add_task(f"Downloading '{path_file.name}'", total=total_bytes)
                 for chunk in iter(lambda: response.read(chunk_size), b""):
                     file.write(chunk)
+                    received_bytes += len(chunk)
                     progress.update(task, advance=len(chunk))
+            if total_bytes is not None and received_bytes != total_bytes:
+                raise OSError(
+                    f"Incomplete download of '{path_file.name}': got {received_bytes} of {total_bytes} bytes."
+                )
+            path_partial_file.replace(path_file)
         except BaseException:
             path_partial_file.unlink(missing_ok=True)
             raise
 
-    path_partial_file.replace(path_file)
     return path_file
