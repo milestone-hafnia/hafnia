@@ -2,7 +2,7 @@ import json
 import re
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional
 
 from rich.console import Console
 from rich.filesize import decimal as format_file_size
@@ -216,8 +216,23 @@ def download_experiment_model(experiment_id: str, output_dir: Path = Path("."), 
     return path
 
 
+def iter_experiment_log_pages(endpoint: str, headers: Dict[str, str]) -> Iterator[List[Dict]]:
+    """Yields the log records of an experiment page by page, oldest first."""
+    params: Dict[str, Any] = {"order": "asc", "limit": LOGS_PAGE_SIZE}
+    while True:
+        page: List[Dict] = http.fetch(endpoint, headers=headers, params=params)  # type: ignore[assignment]
+        yield page
+        if len(page) < LOGS_PAGE_SIZE:
+            return
+        params = {"order": "asc", "limit": LOGS_PAGE_SIZE, "after": page[-1]["created_at"]}
+
+
 def download_experiment_logs(experiment_id: str, output_dir: Path = Path("."), cfg: Optional[Config] = None) -> Path:
-    """Download all log records of an experiment (any state) as JSON Lines into `<output_dir>/<name>_<id>/`."""
+    """Download all log records of an experiment (any state) as JSON Lines into `<output_dir>/<name>_<id>/`.
+
+    Records are written page by page, so memory use does not grow with the size of the logs. They go to a
+    `.part` file that replaces the final file only when the download is complete.
+    """
     cfg = cfg or Config()
     experiment_id = validate_experiment_id(experiment_id)
     experiment = get_experiment(experiment_id, cfg=cfg)
@@ -225,19 +240,26 @@ def download_experiment_logs(experiment_id: str, output_dir: Path = Path("."), c
 
     endpoint = f"{cfg.get_platform_endpoint('experiments')}/{experiment_id}/logs"
     headers = {"Authorization": cfg.api_key}
-    records: List[Dict] = []
-    params: Dict[str, Any] = {"order": "asc", "limit": LOGS_PAGE_SIZE}
-    user_logger.info(f"Downloading logs of experiment {experiment_id}")
-    with stderr_console().status("Downloading logs: 0 records") as status:
-        while True:
-            page = http.fetch(endpoint, headers=headers, params=params)
-            records.extend(page)  # type: ignore[arg-type]
-            status.update(f"Downloading logs: {len(records)} records")
-            if len(page) < LOGS_PAGE_SIZE:  # type: ignore[arg-type]
-                break
-            params = {"order": "asc", "limit": LOGS_PAGE_SIZE, "after": page[-1]["created_at"]}  # type: ignore[index]
+    path = experiment_folder(output_dir, name, experiment_id) / f"logs-{sanitize_name(name)}.jsonl"
+    partial_path = path.with_name(f"{path.name}.part")
+    count = 0
 
-    folder = experiment_folder(output_dir, name, experiment_id)
-    path = save_jsonl(folder / f"logs-{sanitize_name(name)}.jsonl", records)
-    user_logger.info(f"Saved {len(records)} log records ({format_file_size(path.stat().st_size)}) to {path}")
+    user_logger.info(f"Downloading logs of experiment {experiment_id}")
+    try:
+        with stderr_console().status("Downloading logs: 0 records") as status:
+
+            def records() -> Iterator[Dict]:
+                nonlocal count
+                for page in iter_experiment_log_pages(endpoint, headers):
+                    count += len(page)
+                    status.update(f"Downloading logs: {count} records")
+                    yield from page
+
+            save_jsonl(partial_path, records())
+        partial_path.replace(path)
+    except BaseException:
+        partial_path.unlink(missing_ok=True)
+        raise
+
+    user_logger.info(f"Saved {count} log records ({format_file_size(path.stat().st_size)}) to {path}")
     return path

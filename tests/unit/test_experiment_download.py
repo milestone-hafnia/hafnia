@@ -218,3 +218,39 @@ def test_experiments_jsonl_has_one_object_per_line_with_the_table_fields() -> No
         {"id": EXP_ID, "name": "baseline é", "state": "EXPERIMENT_SUCCEEDED", "created_at": "t1", "description": None},
         {"id": OTHER_ID, "name": "second", "state": "EXPERIMENT_FAILED", "created_at": "t2", "description": "d"},
     ]
+
+
+def test_logs_are_written_page_by_page(cfg: Config, tmp_path: Path) -> None:
+    records = make_records(2500)
+    partial_path = tmp_path / f"baseline_{EXP_ID}" / "logs-baseline.jsonl.part"
+    sizes_seen: List[int] = []
+    serve = paged_logs(records, [])
+
+    def logs(params: Optional[Dict]) -> List[Dict[str, Any]]:
+        sizes_seen.append(partial_path.stat().st_size if partial_path.exists() else 0)
+        return serve(params)
+
+    with patch("hafnia.platform.experiment.http.fetch", side_effect=fetch_router(logs=logs)[0]):
+        path = exp.download_experiment_logs(EXP_ID, tmp_path, cfg=cfg)
+    assert sizes_seen[0] == 0
+    assert 0 < sizes_seen[1] < sizes_seen[2]
+    assert read_jsonl(path) == records
+    assert not partial_path.exists()
+
+
+def test_logs_failed_download_keeps_previous_file(cfg: Config, tmp_path: Path) -> None:
+    with patch("hafnia.platform.experiment.http.fetch", side_effect=fetch_router(logs=make_records(3))[0]):
+        path = exp.download_experiment_logs(EXP_ID, tmp_path, cfg=cfg)
+    serve = paged_logs(make_records(2500), [])
+
+    def logs(params: Optional[Dict]) -> List[Dict[str, Any]]:
+        assert params is not None
+        if "after" in params:
+            raise hafnia_http.HTTPStatusError(502, "bad gateway")
+        return serve(params)
+
+    with patch("hafnia.platform.experiment.http.fetch", side_effect=fetch_router(logs=logs)[0]):
+        with pytest.raises(hafnia_http.HTTPStatusError):
+            exp.download_experiment_logs(EXP_ID, tmp_path, cfg=cfg)
+    assert len(read_jsonl(path)) == 3
+    assert list(path.parent.iterdir()) == [path]
