@@ -286,7 +286,7 @@ def print_sample_and_task_counts(dataset: HafniaDataset) -> None:
     rprint(rich_table)
 
 
-def check_dataset(dataset: HafniaDataset, check_splits: bool = True):
+def check_dataset(dataset: HafniaDataset, check_splits: bool = True, check_sample: Optional[bool] = None):
     """Run integrity checks on a dataset and raise on the first violation found.
 
     Verifies that the dataset name is non-empty, that `info.tasks` is consistent with the
@@ -296,19 +296,27 @@ def check_dataset(dataset: HafniaDataset, check_splits: bool = True):
     Each `Sample` is also instantiated as a sanity check on the row schema.
 
     Args:
-        check_splits: If True, additionally require a non-empty sample subset and the presence of
-            every split in `SplitName.valid_splits()`. Disable for partial datasets that
-            intentionally lack one or more splits.
+        check_splits: If True, additionally require the presence of every split in
+            `SplitName.valid_splits()`. Disable for partial datasets that intentionally lack one or
+            more splits.
+        check_sample: Whether to require a non-empty sample subset (samples tagged as part of the
+            sample dataset). `None` (default) follows `check_splits`, which is the behavior from before
+            this argument existed. Pass `False` to check the splits of a dataset that has no sample
+            subset, e.g. a hidden variant whose sample dataset comes from another source. Pass `True`
+            to require a sample subset without checking the splits.
     """
 
     user_logger.info("Checking Hafnia dataset...")
     assert isinstance(dataset.info.dataset_name, str) and len(dataset.info.dataset_name) > 0
 
-    if check_splits:
+    if check_sample is None:
+        check_sample = check_splits
+    if check_sample:
         sample_dataset = dataset.create_sample_dataset()
         if len(sample_dataset) == 0:
             raise ValueError("The dataset does not include a sample dataset")
 
+    if check_splits:
         actual_splits = dataset.samples.select(pl.col(SampleField.SPLIT)).unique().to_series().to_list()
         required_splits = SplitName.valid_splits()
 
