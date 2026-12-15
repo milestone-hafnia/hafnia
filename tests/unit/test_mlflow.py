@@ -152,17 +152,21 @@ def test_url_override_wins(monkeypatch: pytest.MonkeyPatch) -> None:
     assert mlflow.resolve_mlflow_url("https://anything.test") == "https://custom.example"
 
 
-def test_url_known_hosts() -> None:
+def test_url_derived_from_platform_host() -> None:
     assert mlflow.resolve_mlflow_url("https://api.hafnia.milestonesys.com") == MLFLOW
     assert (
         mlflow.resolve_mlflow_url("https://api.staging.projecthafnia.com")
         == "https://mlflow.training.staging.projecthafnia.com"
     )
+    assert (
+        mlflow.resolve_mlflow_url("https://api.eu.hafnia.milestonesys.com")
+        == "https://mlflow.training.eu.hafnia.milestonesys.com"
+    )
 
 
 def test_url_unknown_host_tells_user_to_set_variable() -> None:
     with pytest.raises(ValueError, match="HAFNIA_MLFLOW_URL"):
-        mlflow.resolve_mlflow_url("https://api.eu.hafnia.milestonesys.com")
+        mlflow.resolve_mlflow_url("https://platform.example.com")
 
 
 def test_invalid_id_raises_before_any_request(cfg: Config, tmp_path: Path) -> None:
@@ -292,7 +296,7 @@ def test_info_key_without_training_service(cfg: Config, tmp_path: Path) -> None:
 
 
 def test_info_unknown_tracking_address(cfg: Config, tmp_path: Path) -> None:
-    cfg.platform_url = "https://api.eu.hafnia.milestonesys.com"  # type: ignore[misc]
+    cfg.platform_url = "https://platform.example.com"  # type: ignore[misc]
     servers = FakeServers()
     document = read_info(run_info_download(servers, cfg, tmp_path))
     assert document["run"] is None and "HAFNIA_MLFLOW_URL" in document["run_note"]

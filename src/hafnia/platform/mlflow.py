@@ -19,10 +19,6 @@ from hafnia.utils import save_json, save_jsonl
 from hafnia_cli.config import Config
 
 MLFLOW_URL_ENV_VAR = "HAFNIA_MLFLOW_URL"
-MLFLOW_URL_BY_PLATFORM_HOST = {
-    "api.hafnia.milestonesys.com": "https://mlflow.training.hafnia.milestonesys.com",
-    "api.staging.projecthafnia.com": "https://mlflow.training.staging.projecthafnia.com",
-}
 MLFLOW_API = "/api/2.0/mlflow"
 HISTORY_PAGE_SIZE = 25000
 MAX_METRICS_IN_SUMMARY = 10
@@ -44,11 +40,11 @@ def resolve_mlflow_url(platform_url: str) -> str:
     if override:
         return override.rstrip("/")
     host = urlparse(platform_url).hostname or ""
-    if host in MLFLOW_URL_BY_PLATFORM_HOST:
-        return MLFLOW_URL_BY_PLATFORM_HOST[host]
-    raise RunUnavailableError(
-        f"The tracking service address for '{platform_url}' is unknown. Set {MLFLOW_URL_ENV_VAR}."
-    )
+    if not host.startswith("api."):
+        raise RunUnavailableError(
+            f"The tracking service address for '{platform_url}' is unknown. Set {MLFLOW_URL_ENV_VAR}."
+        )
+    return f"https://mlflow.training.{host.removeprefix('api.')}"
 
 
 def _request(method: str, url: str, api_key: str, params: Optional[Dict] = None, body: Optional[Dict] = None) -> Dict:
