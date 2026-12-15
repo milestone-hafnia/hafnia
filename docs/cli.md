@@ -128,8 +128,7 @@ hafnia experiment download-metrics EXPERIMENT_ID [-o DIR]
 - `download-metrics` writes `metrics-<experiment name>.jsonl`: the full, non-downsampled history of every metric, one
   `{key, step, value, timestamp}` point per line. It does not include the run info; use `download-info` for that.
 - The `run` part of `download-info` and all of `download-metrics` need an API key that includes the Training service (the
-  key you create for Training aaS); `download-metrics` fails without a run. The tracking service address is derived from the platform URL (`api.<domain>` becomes `mlflow.training.<domain>`); if your
-  platform does not follow that pattern set `HAFNIA_MLFLOW_URL`.
+  key you create for Training aaS); `download-metrics` fails without a run.
 - The download commands print only the written file path on stdout (for metrics, the metrics file). Progress, a short
   summary and errors go to stderr and failures exit non-zero, so scripts can capture the path:
   `MODEL=$(hafnia experiment download-model <id>)`.

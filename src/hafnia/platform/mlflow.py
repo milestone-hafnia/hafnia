@@ -41,9 +41,7 @@ def resolve_mlflow_url(platform_url: str) -> str:
         return override.rstrip("/")
     host = urlparse(platform_url).hostname or ""
     if not host.startswith("api."):
-        raise RunUnavailableError(
-            f"The tracking service address for '{platform_url}' is unknown. Set {MLFLOW_URL_ENV_VAR}."
-        )
+        raise RunUnavailableError(f"The tracking service address for '{platform_url}' could not be determined.")
     return f"https://mlflow.training.{host.removeprefix('api.')}"
 
 

@@ -164,8 +164,8 @@ def test_url_derived_from_platform_host() -> None:
     )
 
 
-def test_url_unknown_host_tells_user_to_set_variable() -> None:
-    with pytest.raises(ValueError, match="HAFNIA_MLFLOW_URL"):
+def test_url_unknown_host_raises() -> None:
+    with pytest.raises(ValueError, match="could not be determined"):
         mlflow.resolve_mlflow_url("https://platform.example.com")
 
 
@@ -299,7 +299,7 @@ def test_info_unknown_tracking_address(cfg: Config, tmp_path: Path) -> None:
     cfg.platform_url = "https://platform.example.com"  # type: ignore[misc]
     servers = FakeServers()
     document = read_info(run_info_download(servers, cfg, tmp_path))
-    assert document["run"] is None and "HAFNIA_MLFLOW_URL" in document["run_note"]
+    assert document["run"] is None and "could not be determined" in document["run_note"]
     assert servers.mlflow_requests == []
 
 

@@ -117,8 +117,7 @@ def cmd_download_info(cfg: Config, experiment_id: str, output_dir: Path) -> None
 
     Prints the written file path. The run part (status, times, hyperparameters, hardware) is null, with a note, when
     the experiment has no tracked run, for example when it failed before training started. No metric history is
-    downloaded; for that use download-metrics. The run needs an API key with the Training service; set
-    HAFNIA_MLFLOW_URL for platforms whose address does not follow the `api.<domain>` pattern.
+    downloaded; for that use download-metrics. The run needs an API key with the Training service.
     """
     from hafnia.platform.mlflow import download_experiment_info
 
@@ -133,7 +132,7 @@ def cmd_download_metrics(cfg: Config, experiment_id: str, output_dir: Path) -> N
     """Download the full metric history of an experiment as JSON Lines. Prints the written file path.
 
     The run info and params are not included; for those use download-info.
-    Needs an API key with the Training service. Set HAFNIA_MLFLOW_URL for platforms whose address does not follow the `api.<domain>` pattern.
+    Needs an API key with the Training service.
     """
     from hafnia.platform.mlflow import download_experiment_metrics
 
