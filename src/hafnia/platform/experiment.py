@@ -1,7 +1,15 @@
-from typing import Dict, List, Optional
+import json
+import re
+import uuid
+from pathlib import Path
+from typing import Any, Dict, Iterator, List, Optional
+
+from rich.console import Console
+from rich.filesize import decimal as format_file_size
 
 from hafnia import http
-from hafnia.utils import pretty_print_list_as_table, timed
+from hafnia.log import user_logger
+from hafnia.utils import pretty_print_list_as_table, save_jsonl, timed
 from hafnia_cli.config import Config
 
 
@@ -112,3 +120,145 @@ def pretty_print_experiments(experiments: List[Dict]) -> None:
         dict_items=experiments,
         column_name_to_key_mapping=EXPERIMENT_FIELDS,
     )
+
+
+EXPERIMENT_SUCCEEDED = "EXPERIMENT_SUCCEEDED"
+LOGS_PAGE_SIZE = 1000
+MAX_NAME_LENGTH = 100
+EXPERIMENT_JSONL_FIELDS = ("id", "name", "state", "created_at", "description")
+# What `download-info` writes of the platform record. An allow-list on purpose: the API also returns `artifact_url`
+# (a signed link), `checkpoints` and user/workspace ids, which must not end up in a file.
+EXPERIMENT_INFO_FIELDS = (
+    "id",
+    "name",
+    "description",
+    "state",
+    "status_headline",
+    "error",
+    "command",
+    "dataset_recipe",
+    "environment",
+    "tier",
+    "created_at",
+    "training_started_at",
+    "training_finished_at",
+    "training_duration_seconds",
+    "cost",
+    "credits_consumed",
+)
+
+
+def validate_experiment_id(experiment_id: str) -> str:
+    try:
+        return str(uuid.UUID(experiment_id))
+    except ValueError:
+        raise ValueError(f"'{experiment_id}' is not a valid experiment id (expected a UUID).") from None
+
+
+def sanitize_name(name: str) -> str:
+    cleaned = re.sub(r"[^\w.\-]", "_", name, flags=re.ASCII).strip("_")[:MAX_NAME_LENGTH]
+    return cleaned or "experiment"
+
+
+def experiment_folder(output_dir: Path, name: str, experiment_id: str) -> Path:
+    """Folder `<output_dir>/<name>_<id>`: experiment names are not unique, ids are."""
+    return Path(output_dir) / f"{sanitize_name(name)}_{experiment_id}"
+
+
+def stderr_console() -> Console:
+    """Progress is drawn on stderr, so stdout stays free for the written path."""
+    return Console(stderr=True)
+
+
+def format_experiments_jsonl(experiments: List[Dict]) -> str:
+    """One JSON object per experiment per line, with the fields of the experiment table."""
+    return "\n".join(
+        json.dumps({field: experiment.get(field) for field in EXPERIMENT_JSONL_FIELDS}, ensure_ascii=False)
+        for experiment in experiments
+    )
+
+
+def select_experiment_info(experiment: Dict) -> Dict:
+    """Only the allow-listed fields of the platform's experiment record."""
+    return {field: experiment.get(field) for field in EXPERIMENT_INFO_FIELDS}
+
+
+def get_experiment(experiment_id: str, cfg: Optional[Config] = None) -> Dict:
+    cfg = cfg or Config()
+    experiment_id = validate_experiment_id(experiment_id)
+    endpoint = f"{cfg.get_platform_endpoint('experiments')}/{experiment_id}"
+    return http.fetch(endpoint, headers={"Authorization": cfg.api_key})
+
+
+def download_experiment_model(experiment_id: str, output_dir: Path = Path("."), cfg: Optional[Config] = None) -> Path:
+    """Download the trained model of a succeeded experiment into `<output_dir>/<name>_<id>/`."""
+    cfg = cfg or Config()
+    experiment_id = validate_experiment_id(experiment_id)
+    experiment = get_experiment(experiment_id, cfg=cfg)
+    state = experiment.get("state")
+    if state != EXPERIMENT_SUCCEEDED:
+        raise ValueError(
+            f"Experiment {experiment_id} is in state '{state}'; a model exists only after {EXPERIMENT_SUCCEEDED}."
+        )
+
+    endpoint = f"{cfg.get_platform_endpoint('experiments')}/{experiment_id}/model"
+    try:
+        response = http.fetch(endpoint, headers={"Authorization": cfg.api_key})
+    except http.HTTPStatusError as error:
+        if error.status == 404:
+            raise ValueError(f"Experiment {experiment_id} succeeded but produced no model.") from error
+        raise
+    folder = experiment_folder(output_dir, experiment.get("name", ""), experiment_id)
+    user_logger.info(f"Downloading model of experiment {experiment_id}")
+    path = http.download_file(response["path"], folder, console=stderr_console())
+    user_logger.info(f"Saved model ({format_file_size(path.stat().st_size)}) to {path}")
+    return path
+
+
+def iter_experiment_log_pages(endpoint: str, headers: Dict[str, str]) -> Iterator[List[Dict]]:
+    """Yields the log records of an experiment page by page, oldest first."""
+    params: Dict[str, Any] = {"order": "asc", "limit": LOGS_PAGE_SIZE}
+    while True:
+        page: List[Dict] = http.fetch(endpoint, headers=headers, params=params)  # type: ignore[assignment]
+        yield page
+        if len(page) < LOGS_PAGE_SIZE:
+            return
+        params = {"order": "asc", "limit": LOGS_PAGE_SIZE, "after": page[-1]["created_at"]}
+
+
+def download_experiment_logs(experiment_id: str, output_dir: Path = Path("."), cfg: Optional[Config] = None) -> Path:
+    """Download all log records of an experiment (any state) as JSON Lines into `<output_dir>/<name>_<id>/`.
+
+    Records are written page by page, so memory use does not grow with the size of the logs. They go to a
+    `.part` file that replaces the final file only when the download is complete.
+    """
+    cfg = cfg or Config()
+    experiment_id = validate_experiment_id(experiment_id)
+    experiment = get_experiment(experiment_id, cfg=cfg)
+    name = experiment.get("name", "")
+
+    endpoint = f"{cfg.get_platform_endpoint('experiments')}/{experiment_id}/logs"
+    headers = {"Authorization": cfg.api_key}
+    path = experiment_folder(output_dir, name, experiment_id) / f"logs-{sanitize_name(name)}.jsonl"
+    partial_path = path.with_name(f"{path.name}.part")
+    count = 0
+
+    user_logger.info(f"Downloading logs of experiment {experiment_id}")
+    try:
+        with stderr_console().status("Downloading logs: 0 records") as status:
+
+            def records() -> Iterator[Dict]:
+                nonlocal count
+                for page in iter_experiment_log_pages(endpoint, headers):
+                    count += len(page)
+                    status.update(f"Downloading logs: {count} records")
+                    yield from page
+
+            save_jsonl(partial_path, records())
+        partial_path.replace(path)
+    except BaseException:
+        partial_path.unlink(missing_ok=True)
+        raise
+
+    user_logger.info(f"Saved {count} log records ({format_file_size(path.stat().st_size)}) to {path}")
+    return path
