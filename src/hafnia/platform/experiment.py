@@ -156,7 +156,6 @@ def validate_experiment_id(experiment_id: str) -> str:
 
 
 def sanitize_name(name: str) -> str:
-    """Same rule the backend uses for download names, cut to a safe length; never empty."""
     cleaned = re.sub(r"[^\w.\-]", "_", name, flags=re.ASCII).strip("_")[:MAX_NAME_LENGTH]
     return cleaned or "experiment"
 
