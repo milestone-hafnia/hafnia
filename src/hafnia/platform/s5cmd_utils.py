@@ -101,6 +101,19 @@ def execute_commands(
                 f" commands with s5cmd. The first {show_n_lines} is printed below:\n{str_error_lines}"
             )
             raise RuntimeError("Errors occurred during s5cmd execution.")
+
+        returncode = process.wait()
+        if returncode != 0:
+            raise RuntimeError(f"s5cmd exited with non-zero exit code {returncode}.")
+
+        # s5cmd reports one line per executed command. More lines than requested commands means that
+        # something other than the requested operations was executed (e.g. injected through a path).
+        n_reported = sum(1 for line in lines if line)
+        if n_reported > len(commands):
+            raise RuntimeError(
+                f"s5cmd reported {n_reported} operations for {len(commands)} requested commands. "
+                "Unexpected operations may have been executed; the dataset metadata may be corrupt or malicious."
+            )
     return lines
 
 
@@ -149,6 +162,20 @@ def list_bucket(bucket_prefix: str, append_envs: Optional[Dict[str, str]] = None
     return files_in_s3
 
 
+def _validate_s5cmd_path(path: str) -> None:
+    """Reject paths that could break out of a quoted argument in an ``s5cmd run`` command file.
+
+    ``s5cmd run`` reads one command per line, so a double quote or any control character (newline, carriage
+    return, ...) in a path would let a value (e.g. dataset metadata ``remote_path``) terminate the ``cp`` command
+    and append commands of its own. The value itself is not echoed in the error as it is untrusted.
+    """
+    if '"' in path or any(ord(char) < 32 or ord(char) == 127 for char in path):
+        raise ValueError(
+            "Refusing to run s5cmd: a path contains a double quote or control character "
+            f"(path length {len(path)}). The dataset metadata may be corrupt or malicious."
+        )
+
+
 def fast_copy_files(
     src_paths: List[str],
     dst_paths: List[str],
@@ -157,6 +184,8 @@ def fast_copy_files(
 ) -> List[str]:
     if len(src_paths) != len(dst_paths):
         raise ValueError("Source and destination paths must have the same length.")
+    for path in (*src_paths, *dst_paths):
+        _validate_s5cmd_path(path)
     cmds = [f'cp "{src}" "{dst}"' for src, dst in zip(src_paths, dst_paths)]
     lines = execute_commands(cmds, append_envs=append_envs, description=description)
     return lines

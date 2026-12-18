@@ -389,6 +389,40 @@ MISSING_LOCALLY_COLUMN = "MissingLocally"
 MAX_PATH_LENGTH = 255
 
 
+def _reject_unsafe_characters(remote_path: str) -> None:
+    if '"' in remote_path or any(ord(char) < 32 or ord(char) == 127 for char in remote_path):
+        raise ValueError(
+            "Remote path contains a double quote or control character and is rejected "
+            f"(path length {len(remote_path)}). The dataset metadata may be corrupt or malicious."
+        )
+
+
+# Layout written by the CLI on upload: s3://<bucket>/<variant>/data/<hh>/<hh>/<xxh3_128 hex><suffix>
+# (see 's3_prefix_from_hash'). To support another layout in the future, extend this pattern.
+_REMOTE_PATH_PATTERN = re.compile(
+    r"s3://[a-z0-9][a-z0-9.\-]{1,61}[a-z0-9]"  # bucket name (3-63 chars, S3 naming rules)
+    r"/(?:sample|hidden)"  # dataset variant
+    r"/data/(?P<h1>[0-9a-f]{2})/(?P<h2>[0-9a-f]{2})/(?P=h1)(?P=h2)[0-9a-f]{28}"  # content hash, prefixed by its first bytes
+    r"(?:\.[A-Za-z0-9]+)?"  # optional file suffix
+)
+
+
+def validate_remote_path(remote_path: object) -> str:
+    """Validate a ``remote_path`` read from dataset metadata (untrusted: authored by the dataset owner).
+
+    Strict allow-list: only the content-hash layout the CLI itself writes is accepted
+    (``s3://<bucket>/<variant>/data/<hh>/<hh>/<hash><suffix>``), which also excludes quotes, newlines and any other
+    control characters. The value is not echoed in error messages.
+    """
+    if not isinstance(remote_path, str) or _REMOTE_PATH_PATTERN.fullmatch(remote_path) is None:
+        raise ValueError(
+            "Dataset metadata contains a remote path that does not match the expected "
+            "'s3://<bucket>/<variant>/data/<hh>/<hh>/<hash><suffix>' layout. Aborting download. "
+            "The dataset metadata may be corrupt or malicious."
+        )
+    return remote_path
+
+
 def local_path_from_remote_path(
     remote_src_path: str,
     path_data: Path,
@@ -404,6 +438,11 @@ def local_path_from_remote_path(
     """
     if extend_name_by_subfolder is not None and extend_name_by_subfolder < 0:
         raise ValueError(f"'extend_name_by_subfolder' must be a non-negative integer. Got {extend_name_by_subfolder}.")
+
+    # 'remote_src_path' comes from dataset metadata, which is controlled by whoever created the dataset.
+    # Fail closed on characters that can break out of a quoted s5cmd argument (also in the shortened-name branch,
+    # where 'Path(filename).suffix' would otherwise carry them into the local path).
+    _reject_unsafe_characters(remote_src_path)
 
     path_parts_all = remote_src_path.split("/")
     if extend_name_by_subfolder is None:
@@ -443,6 +482,7 @@ def _resolve_local_download_paths(
 
     update_rows = []
     for remote_src_path in dataset.samples[SampleField.REMOTE_PATH].unique().to_list():
+        validate_remote_path(remote_src_path)
         local_path_str = local_path_from_remote_path(
             remote_src_path=remote_src_path,
             path_data=path_data,
