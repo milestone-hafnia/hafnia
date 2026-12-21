@@ -162,17 +162,23 @@ def list_bucket(bucket_prefix: str, append_envs: Optional[Dict[str, str]] = None
     return files_in_s3
 
 
-def _validate_s5cmd_path(path: str) -> None:
-    """Reject paths that could break out of a quoted argument in an ``s5cmd run`` command file.
+def validate_s5cmd_argument(value: str, allow_backslash: bool = False) -> None:
+    """Reject values that could break out of a double-quoted argument in an ``s5cmd run`` command file.
 
     ``s5cmd run`` reads one command per line, so a double quote or any control character (newline, carriage
-    return, ...) in a path would let a value (e.g. dataset metadata ``remote_path``) terminate the ``cp`` command
-    and append commands of its own. The value itself is not echoed in the error as it is untrusted.
+    return, ...) would let a value (e.g. dataset metadata ``remote_path``) terminate the ``cp`` command and append
+    commands of its own. A backslash is an escape character for s5cmd: ``\\"`` is an escaped quote, so a value that
+    ends with a backslash swallows the closing quote and smuggles words (e.g. flags) into the command. A trailing
+    backslash is therefore always rejected, and backslashes anywhere are rejected unless ``allow_backslash`` is set
+    (for local Windows paths, which legitimately contain them). The value is not echoed in the error as it is
+    untrusted.
     """
-    if '"' in path or any(ord(char) < 32 or ord(char) == 127 for char in path):
+    has_unsafe_character = '"' in value or any(ord(char) < 32 or ord(char) == 127 for char in value)
+    has_unsafe_backslash = value.endswith("\\") or (not allow_backslash and "\\" in value)
+    if has_unsafe_character or has_unsafe_backslash:
         raise ValueError(
-            "Refusing to run s5cmd: a path contains a double quote or control character "
-            f"(path length {len(path)}). The dataset metadata may be corrupt or malicious."
+            "Refusing to run s5cmd: a path contains a double quote, backslash or control character "
+            f"(path length {len(value)}). The dataset metadata may be corrupt or malicious."
         )
 
 
@@ -185,7 +191,8 @@ def fast_copy_files(
     if len(src_paths) != len(dst_paths):
         raise ValueError("Source and destination paths must have the same length.")
     for path in (*src_paths, *dst_paths):
-        _validate_s5cmd_path(path)
+        # S3 keys never need backslashes; local Windows paths do.
+        validate_s5cmd_argument(path, allow_backslash=not path.startswith("s3://"))
     cmds = [f'cp "{src}" "{dst}"' for src, dst in zip(src_paths, dst_paths)]
     lines = execute_commands(cmds, append_envs=append_envs, description=description)
     return lines

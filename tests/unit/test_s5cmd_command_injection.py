@@ -309,3 +309,25 @@ def test_s3_prefix_from_hash_rejects_suffixes_the_download_would_reject(suffix: 
 
     with pytest.raises(ValueError):
         s3_prefix_from_hash(hash="b007d78caa9cef92f9731f32c5b13d8b", suffix=suffix)
+
+
+BACKSLASH_SMUGGLING = {
+    # Reported by review: with s5cmd v2.3.0 '\\"' is an escaped quote, so the closing quote is swallowed and extra
+    # words/flags can be smuggled in (the destination also becomes a cwd-relative path).
+    "trailing_backslash_src": (f"{BUCKET}/sample/k x\\", "/tmp/d/ok.jpg"),
+    "trailing_backslash_dst": (GOOD_SRC, "/tmp/d/ok.jpg\\"),
+    "backslash_in_s3_key": (f"{BUCKET}/sample/a\\b.jpg", "/tmp/d/ok.jpg"),
+}
+
+
+@pytest.mark.parametrize("src,dst", BACKSLASH_SMUGGLING.values(), ids=BACKSLASH_SMUGGLING.keys())
+def test_fast_copy_files_rejects_backslash_escapes(fake_s5cmd, src: str, dst: str):
+    with pytest.raises(ValueError):
+        fast_copy_files(src_paths=[src], dst_paths=[dst])
+    assert fake_s5cmd() == []
+
+
+def test_fast_copy_files_allows_backslashes_in_local_windows_paths(fake_s5cmd):
+    """Local Windows paths contain backslashes; only a trailing one (escaping the closing quote) is unsafe."""
+    fast_copy_files(src_paths=["C:\\data\\img.jpg"], dst_paths=[f"{BUCKET}/sample/{HASH_FILE}"])
+    assert len(fake_s5cmd()) == 1

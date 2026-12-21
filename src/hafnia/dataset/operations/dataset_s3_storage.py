@@ -29,6 +29,7 @@ from hafnia.platform.s5cmd_utils import (
     AwsCredentials,
     ResourceCredentials,
     fast_copy_files,
+    validate_s5cmd_argument,
 )
 from hafnia.utils import progress_bar
 from hafnia_cli.config import Config
@@ -389,14 +390,6 @@ MISSING_LOCALLY_COLUMN = "MissingLocally"
 MAX_PATH_LENGTH = 255
 
 
-def _reject_unsafe_characters(remote_path: str) -> None:
-    if '"' in remote_path or any(ord(char) < 32 or ord(char) == 127 for char in remote_path):
-        raise ValueError(
-            "Remote path contains a double quote or control character and is rejected "
-            f"(path length {len(remote_path)}). The dataset metadata may be corrupt or malicious."
-        )
-
-
 _BUCKET_PATTERN = r"s3://[a-z0-9][a-z0-9.\-]{1,61}[a-z0-9]"  # bucket name (3-63 chars, S3 naming rules)
 _DATA_FILE_PATTERN = (
     r"data/(?P<h1>[0-9a-f]{2})/(?P<h2>[0-9a-f]{2})/(?P=h1)(?P=h2)[0-9a-f]{28}"  # content hash, prefixed by its first bytes
@@ -471,7 +464,7 @@ def local_path_from_remote_path(
     # 'remote_src_path' comes from dataset metadata, which is controlled by whoever created the dataset.
     # Fail closed on characters that can break out of a quoted s5cmd argument (also in the shortened-name branch,
     # where 'Path(filename).suffix' would otherwise carry them into the local path).
-    _reject_unsafe_characters(remote_src_path)
+    validate_s5cmd_argument(remote_src_path)
 
     path_parts_all = remote_src_path.split("/")
     if extend_name_by_subfolder is None:
