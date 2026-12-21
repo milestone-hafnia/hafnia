@@ -10,9 +10,9 @@ The tests use a fake ``s5cmd`` executable that records every operation it is ask
 only the expected operations are executed.
 """
 
+import contextlib
 import json
-import os
-import stat
+import subprocess
 import sys
 import textwrap
 from pathlib import Path
@@ -26,7 +26,9 @@ from hafnia.dataset.operations.dataset_s3_storage import (
     _resolve_local_download_paths,
     local_path_from_remote_path,
     validate_remote_path,
+    validate_user_bucket_remote_path,
 )
+from hafnia.platform import s5cmd_utils
 from hafnia.platform.s5cmd_utils import fast_copy_files
 
 FAKE_S5CMD = textwrap.dedent(
@@ -44,7 +46,11 @@ FAKE_S5CMD = textwrap.dedent(
             line = line.strip()
             if not line or line.startswith("#"):
                 continue
-            ops.append(shlex.split(line))
+            # Backslashes are literal (Windows paths); posix shlex would treat them as escape characters.
+            lexer = shlex.shlex(line, posix=True)
+            lexer.whitespace_split = True
+            lexer.escape = ""
+            ops.append(list(lexer))
     else:
         ops.append(args)
     with open(log_path, "a") as f:
@@ -66,11 +72,24 @@ GOOD_SRC_2 = f"{BUCKET}/sample/data/82/e8/82e803ac167ac32fc08a0e93fe7affb6.jpg"
 def fake_s5cmd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    exe = bin_dir / "s5cmd"
+    exe = bin_dir / "s5cmd.py"
     exe.write_text(FAKE_S5CMD)
-    exe.chmod(exe.stat().st_mode | stat.S_IXUSR)
+    exe_str = str(exe)
+
+    # An extensionless/shebang script cannot be launched (or found on PATH) on Windows. Point the lookup at the
+    # fake and always launch it through the current interpreter so the tests behave the same on every platform.
+    def _via_interpreter(original):
+        def launch(command, *args, **kwargs):
+            if command and command[0] == exe_str:
+                command = [sys.executable, *command]
+            return original(command, *args, **kwargs)
+
+        return launch
+
+    monkeypatch.setattr(s5cmd_utils, "find_s5cmd", lambda: exe_str)
+    monkeypatch.setattr(s5cmd_utils.subprocess, "Popen", _via_interpreter(subprocess.Popen))
+    monkeypatch.setattr(s5cmd_utils.subprocess, "run", _via_interpreter(subprocess.run))
     log_path = tmp_path / "s5cmd_ops.log"
-    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv("FAKE_S5CMD_LOG", str(log_path))
 
     def executed_ops() -> List[List[str]]:
@@ -114,11 +133,10 @@ def test_malicious_remote_path_cannot_inject_s5cmd_commands(fake_s5cmd, tmp_path
     src_paths = [GOOD_SRC, payload]
     dst_paths = [str(tmp_path / "a.jpg"), str(tmp_path / "b.jpg")]
 
-    try:
+    # Failing closed is acceptable, but an exception does not prove nothing ran: execute_commands() can also raise
+    # after s5cmd has already executed operations. So always inspect what the fake recorded.
+    with contextlib.suppress(ValueError, RuntimeError):
         fast_copy_files(src_paths=src_paths, dst_paths=dst_paths)
-    except (ValueError, RuntimeError):
-        # Fail-closed (validation error) is an acceptable fix.
-        return
 
     ops = fake_s5cmd()
     assert len(ops) <= len(src_paths), (
@@ -135,10 +153,8 @@ def test_malicious_remote_path_cannot_inject_s5cmd_commands(fake_s5cmd, tmp_path
 def test_malicious_destination_cannot_inject_s5cmd_commands(fake_s5cmd, tmp_path: Path, bad_char: str):
     """Same sink, destination side (also fed by dataset-derived filenames)."""
     dst = f'{tmp_path}/a.jpg"{bad_char}cp "{GOOD_SRC}" "{EVIL_DST}"{bad_char}#'
-    try:
+    with contextlib.suppress(ValueError, RuntimeError):
         fast_copy_files(src_paths=[GOOD_SRC], dst_paths=[dst])
-    except (ValueError, RuntimeError):
-        return
     ops = fake_s5cmd()
     assert len(ops) <= 1, f"Injected command executed: {_copy_pairs(ops)}"
     assert all(EVIL_DST not in op for op in ops)
@@ -191,6 +207,44 @@ def test_validate_remote_path_rejects_untrusted_values(remote_path):
         validate_remote_path(remote_path)
 
 
+HASH_FILE = "data/b0/07/b007d78caa9cef92f9731f32c5b13d8b.jpg"
+USER_BUCKET_REJECTED = {
+    **{k: v for k, v in STRICT_REJECTED.items() if "variant" not in k},
+    "quote_in_prefix": f'{BUCKET}/my"prefix/{HASH_FILE}',
+    "newline_in_prefix": f"{BUCKET}/prefix\ncp/{HASH_FILE}",
+    "parent_segment": f"{BUCKET}/../{HASH_FILE}",
+    "current_segment": f"{BUCKET}/./{HASH_FILE}",
+    "empty_segment": f"{BUCKET}/a//{HASH_FILE}",
+    "space_in_prefix": f"{BUCKET}/my prefix/{HASH_FILE}",
+    "wildcard_in_prefix": f"{BUCKET}/*/{HASH_FILE}",
+    "no_data_folder": f"{BUCKET}/sample/b0/07/b007d78caa9cef92f9731f32c5b13d8b.jpg",
+}
+
+
+@pytest.mark.parametrize("remote_path", USER_BUCKET_REJECTED.values(), ids=USER_BUCKET_REJECTED.keys())
+def test_validate_user_bucket_remote_path_rejects_untrusted_values(remote_path):
+    with pytest.raises(ValueError):
+        validate_user_bucket_remote_path(remote_path)
+
+
+@pytest.mark.parametrize(
+    "remote_path",
+    [
+        f"{BUCKET}/{HASH_FILE}",  # to_s3(bucket_prefix="my-bucket"): no variant folder
+        f"{BUCKET}/sample/{HASH_FILE}",
+        f"{BUCKET}/team-a/ds_v1.2/{HASH_FILE}",
+    ],
+    ids=["no_prefix", "variant", "nested_prefix"],
+)
+def test_validate_user_bucket_remote_path_accepts_to_s3_layout(remote_path):
+    assert validate_user_bucket_remote_path(remote_path) == remote_path
+
+
+def test_platform_validation_stays_strict_without_variant():
+    with pytest.raises(ValueError):
+        validate_remote_path(f"{BUCKET}/{HASH_FILE}")
+
+
 @pytest.mark.parametrize(
     "remote_path",
     [
@@ -227,6 +281,7 @@ def test_resolve_download_paths_rejects_malicious_remote_path_before_any_downloa
             tmp_path,
             extend_name_by_subfolder=None,
             subfolder_name="data",
+            validate=validate_remote_path,
         )
     assert fake_s5cmd() == []
 
@@ -245,3 +300,12 @@ def test_execute_commands_fails_on_nonzero_exit_code(fake_s5cmd, tmp_path: Path,
     monkeypatch.setenv("FAKE_S5CMD_EXIT_CODE", "1")
     with pytest.raises(RuntimeError):
         fast_copy_files(src_paths=[GOOD_SRC], dst_paths=[str(tmp_path / "a.jpg")])
+
+
+@pytest.mark.parametrize("suffix", ['.jp"g', ".jpg\n#", ".tar.gz", ".j pg", "jpg", ".", "/.jpg"])
+def test_s3_prefix_from_hash_rejects_suffixes_the_download_would_reject(suffix: str):
+    """Write-time validation: an upload must not produce a path that ``validate_remote_path`` rejects."""
+    from hafnia.dataset.operations.dataset_s3_storage import s3_prefix_from_hash
+
+    with pytest.raises(ValueError):
+        s3_prefix_from_hash(hash="b007d78caa9cef92f9731f32c5b13d8b", suffix=suffix)
