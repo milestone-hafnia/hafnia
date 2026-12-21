@@ -4,7 +4,7 @@ import re
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Optional, Tuple
 
 import boto3
 import polars as pl
@@ -29,6 +29,7 @@ from hafnia.platform.s5cmd_utils import (
     AwsCredentials,
     ResourceCredentials,
     fast_copy_files,
+    validate_s5cmd_argument,
 )
 from hafnia.utils import progress_bar
 from hafnia_cli.config import Config
@@ -389,6 +390,61 @@ MISSING_LOCALLY_COLUMN = "MissingLocally"
 MAX_PATH_LENGTH = 255
 
 
+_BUCKET_PATTERN = r"s3://[a-z0-9][a-z0-9.\-]{1,61}[a-z0-9]"  # bucket name (3-63 chars, S3 naming rules)
+_DATA_FILE_PATTERN = (
+    r"data/(?P<h1>[0-9a-f]{2})/(?P<h2>[0-9a-f]{2})/(?P=h1)(?P=h2)[0-9a-f]{28}"  # content hash, prefixed by its first bytes
+    r"(?:\.[A-Za-z0-9]+)?"  # optional file suffix
+)
+_DATA_FILE_REGEX = re.compile(_DATA_FILE_PATTERN)
+
+# Layout written by the CLI on upload to the platform: s3://<bucket>/<variant>/data/<hh>/<hh>/<xxh3_128 hex><suffix>
+# (see 's3_prefix_from_hash'). To support another layout in the future, extend this pattern.
+_PLATFORM_REMOTE_PATH_PATTERN = re.compile(rf"{_BUCKET_PATTERN}/(?:sample|hidden)/{_DATA_FILE_PATTERN}")
+
+# Layout written by 'HafniaDataset.to_s3': s3://<bucket>[/<key prefix>]/data/<hh>/<hh>/<hash><suffix>.
+# The key prefix is chosen by the user, so it is restricted to a conservative set of characters instead of a layout:
+# no quotes, whitespace, control characters or s5cmd wildcards, and no empty or relative ('.', '..') segments.
+_USER_BUCKET_REMOTE_PATH_PATTERN = re.compile(
+    rf"{_BUCKET_PATTERN}/(?:(?!\.{{1,2}}/)[A-Za-z0-9._\-]+/)*{_DATA_FILE_PATTERN}"
+)
+
+_INVALID_REMOTE_PATH_MSG = (
+    "Dataset metadata contains a remote path that does not match the expected "
+    "'{layout}' layout. Aborting download. The dataset metadata may be corrupt or malicious."
+)
+
+
+def _validate_remote_path(remote_path: object, pattern: "re.Pattern[str]", layout: str) -> str:
+    # The value is deliberately not echoed in the error message.
+    if not isinstance(remote_path, str) or pattern.fullmatch(remote_path) is None:
+        raise ValueError(_INVALID_REMOTE_PATH_MSG.format(layout=layout))
+    return remote_path
+
+
+def validate_remote_path(remote_path: object) -> str:
+    """Validate a platform ``remote_path`` read from dataset metadata (untrusted: authored by the dataset owner).
+
+    Strict allow-list: only the content-hash layout the CLI itself writes is accepted
+    (``s3://<bucket>/<variant>/data/<hh>/<hh>/<hash><suffix>``), which also excludes quotes, newlines and any other
+    control characters.
+    """
+    return _validate_remote_path(
+        remote_path, _PLATFORM_REMOTE_PATH_PATTERN, "s3://<bucket>/<variant>/data/<hh>/<hh>/<hash><suffix>"
+    )
+
+
+def validate_user_bucket_remote_path(remote_path: object) -> str:
+    """Validate a ``remote_path`` of a dataset in a user-controlled bucket (written by ``HafniaDataset.to_s3``).
+
+    Same as :func:`validate_remote_path`, but the variant folder is replaced by an optional user-chosen key prefix.
+    """
+    return _validate_remote_path(
+        remote_path,
+        _USER_BUCKET_REMOTE_PATH_PATTERN,
+        "s3://<bucket>[/<prefix>]/data/<hh>/<hh>/<hash><suffix>",
+    )
+
+
 def local_path_from_remote_path(
     remote_src_path: str,
     path_data: Path,
@@ -404,6 +460,11 @@ def local_path_from_remote_path(
     """
     if extend_name_by_subfolder is not None and extend_name_by_subfolder < 0:
         raise ValueError(f"'extend_name_by_subfolder' must be a non-negative integer. Got {extend_name_by_subfolder}.")
+
+    # 'remote_src_path' comes from dataset metadata, which is controlled by whoever created the dataset.
+    # Fail closed on characters that can break out of a quoted s5cmd argument (also in the shortened-name branch,
+    # where 'Path(filename).suffix' would otherwise carry them into the local path).
+    validate_s5cmd_argument(remote_src_path)
 
     path_parts_all = remote_src_path.split("/")
     if extend_name_by_subfolder is None:
@@ -437,12 +498,14 @@ def _resolve_local_download_paths(
     path_output_folder: Path,
     extend_name_by_subfolder: Optional[int],
     subfolder_name: str,
+    validate: Callable[[object], str],
 ) -> Tuple[HafniaDataset, pl.DataFrame]:
     path_data = path_output_folder / subfolder_name
     path_data.mkdir(parents=True, exist_ok=True)
 
     update_rows = []
     for remote_src_path in dataset.samples[SampleField.REMOTE_PATH].unique().to_list():
+        validate(remote_src_path)
         local_path_str = local_path_from_remote_path(
             remote_src_path=remote_src_path,
             path_data=path_data,
@@ -497,6 +560,7 @@ def sync_files_from_platform(
         path_output_folder=path_output_folder,
         extend_name_by_subfolder=extend_name_by_subfolder,
         subfolder_name=subfolder_name,
+        validate=validate_remote_path,
     )
 
     # Extend 'download_df' with dataset name - but keep only unique remote paths to avoid duplicate downloads
@@ -555,6 +619,7 @@ def sync_dataset_files_from_s3(
         path_output_folder=path_output_folder,
         extend_name_by_subfolder=extend_name_by_subfolder,
         subfolder_name=subfolder_name,
+        validate=validate_user_bucket_remote_path,
     )
 
     if force_redownload:
@@ -601,4 +666,10 @@ def s3_prefix_from_hash(hash: str, suffix: str) -> str:
     a flat path of the form ``data/<hash><suffix>`` is used.
     """
     s3_prefix = f"data/{hash[:2]}/{hash[2:4]}/{hash}{suffix}"
+    # Write-time counterpart of the download validation: never upload a path that could not be downloaded again.
+    if _DATA_FILE_REGEX.fullmatch(s3_prefix) is None:
+        raise ValueError(
+            f"Cannot store file with suffix {suffix!r} and hash {hash!r} in S3: the path must match "
+            "'data/<hh>/<hh>/<hash><suffix>' where the suffix is empty or '.' followed by letters/digits only."
+        )
     return s3_prefix
