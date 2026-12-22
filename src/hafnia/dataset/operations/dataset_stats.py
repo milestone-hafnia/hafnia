@@ -291,8 +291,9 @@ def check_dataset(dataset: HafniaDataset, check_splits: bool = True, check_sampl
 
     Verifies that the dataset name is non-empty, that `info.tasks` is consistent with the
     primitive columns in `samples` (delegates to `check_dataset_tasks`), that skeleton
-    annotations match their skeleton template (delegates to `check_dataset_skeletons`), and — when
-    `check_splits=True` — that a sample subset exists and that every required split is present.
+    annotations match their skeleton template (delegates to `check_dataset_skeletons`), that every
+    required split is present (when `check_splits=True`) and that a sample subset exists (when
+    `check_sample` is True, which by default follows `check_splits`).
     Each `Sample` is also instantiated as a sanity check on the row schema.
 
     Args:
@@ -303,7 +304,8 @@ def check_dataset(dataset: HafniaDataset, check_splits: bool = True, check_sampl
             sample dataset). `None` (default) follows `check_splits`, which is the behavior from before
             this argument existed. Pass `False` to check the splits of a dataset that has no sample
             subset, e.g. a hidden variant whose sample dataset comes from another source. Pass `True`
-            to require a sample subset without checking the splits.
+            together with `check_splits=False` to require a sample subset without checking the splits.
+            This flag does not affect the per-row `Sample` schema check, which always runs.
     """
 
     user_logger.info("Checking Hafnia dataset...")
