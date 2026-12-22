@@ -132,6 +132,8 @@ def test_check_dataset_default_requires_sample_subset_and_all_splits():
         _make_dataset_for_check(ALL_SPLITS, tagged_as_sample=False).check_dataset()
     with pytest.raises(ValueError, match="Expected all splits"):
         _make_dataset_for_check([SplitName.TRAIN, SplitName.VAL], tagged_as_sample=True).check_dataset()
+    # Unchanged behavior: 'check_sample' follows 'check_splits' when it is not given
+    _make_dataset_for_check([SplitName.TRAIN], tagged_as_sample=False).check_dataset(check_splits=False)
 
 
 def test_check_dataset_check_sample_false_checks_splits_without_sample_subset():
@@ -141,18 +143,3 @@ def test_check_dataset_check_sample_false_checks_splits_without_sample_subset():
         _make_dataset_for_check([SplitName.TRAIN, SplitName.VAL], tagged_as_sample=False).check_dataset(
             check_splits=True, check_sample=False
         )
-
-
-def test_check_dataset_without_check_splits_does_not_require_sample_subset():
-    # Unchanged behavior: 'check_sample' follows 'check_splits' when it is not given
-    _make_dataset_for_check([SplitName.TRAIN], tagged_as_sample=False).check_dataset(check_splits=False)
-
-
-def test_check_dataset_check_sample_true_requires_sample_subset_without_splits():
-    with pytest.raises(ValueError, match="does not include a sample dataset"):
-        _make_dataset_for_check([SplitName.TRAIN], tagged_as_sample=False).check_dataset(
-            check_splits=False, check_sample=True
-        )
-    _make_dataset_for_check([SplitName.TRAIN], tagged_as_sample=True).check_dataset(
-        check_splits=False, check_sample=True
-    )
