@@ -113,12 +113,24 @@ hafnia runc        build | build-local | launch-local            # Build and run
 Run `hafnia <group> --help` (and `hafnia <group> <subcommand> --help`) to see the full set of
 options for any command.
 
+### Use with AI agents
+
+[`skills/hafnia-cli`](skills/hafnia-cli/SKILL.md) is an [Agent Skill](https://agentskills.io) that teaches coding
+agents such as Claude Code to use the CLI: connect to the platform, find datasets, build recipes, package trainers,
+launch experiments, wait for them and download models, logs and metrics. It needs `hafnia` 0.9.0 or later. You
+keep your API key: the Skill tells the agent to ask you to run `hafnia configure` yourself.
+
+To use it, clone this repository and copy the `skills/hafnia-cli` folder into `~/.claude/skills/`
+(all projects) or `.claude/skills/` (one project). Any agent that reads skill folders can use it.
+Platform concepts are documented at [hafnia.readme.io/docs/taas](https://hafnia.readme.io/docs/taas).
+
 ## Detailed Documentation
 
 For more information, go to our [documentation page](https://hafnia.readme.io/docs/welcome-to-hafnia)
 or use the topic guides below. The rest of this README links into them from each relevant section.
 
 - [CLI](docs/cli.md) — Detailed guide for the Hafnia command-line interface.
+- [Agent Skill](skills/hafnia-cli/SKILL.md) — Let AI coding agents drive the CLI.
 - [Hafnia Dataset Format](docs/dataset.md) — The `HafniaDataset` in-memory format, annotation primitives and operations.
 - [Dataset Recipes](docs/dataset_recipe.md) — Composing reproducible datasets with `DatasetRecipe`.
 - [Custom Datasets](docs/custom_dataset.md) — Building a `HafniaDataset` from your own images and annotations.
