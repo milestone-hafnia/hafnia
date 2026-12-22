@@ -1,7 +1,11 @@
+from typing import List
+
 import pytest
 
 import hafnia
+from hafnia.dataset.dataset_names import TAG_IS_SAMPLE, SplitName
 from hafnia.dataset.hafnia_dataset import HafniaDataset
+from hafnia.dataset.hafnia_dataset_types import DatasetInfo, Sample, TaskInfo
 from hafnia.dataset.primitives import Bbox
 from tests.helper_testing import (
     MICRO_DATASETS,
@@ -101,3 +105,51 @@ def test_print_sample_and_task_counts(micro_dataset_name: str):
 def test_print_class_distribution(micro_dataset_name: str):
     dataset = get_micro_hafnia_dataset(dataset_name=micro_dataset_name, force_update=False)
     dataset.print_class_distribution()
+
+
+def _make_dataset_for_check(splits: List[str], tagged_as_sample: bool) -> HafniaDataset:
+    tasks = [TaskInfo.from_class_names(primitive=Bbox, class_names=["Car"])]
+    samples = [
+        Sample(
+            file_path=f"data/{index}.png",
+            height=10,
+            width=10,
+            split=split,
+            tags=[TAG_IS_SAMPLE] if tagged_as_sample else [],
+            bboxes=[Bbox(class_name="Car", class_idx=0, top_left_x=0.1, top_left_y=0.1, width=0.5, height=0.5)],
+        )
+        for index, split in enumerate(splits)
+    ]
+    return HafniaDataset.from_samples_list(samples, DatasetInfo(dataset_name="test-check-dataset", tasks=tasks))
+
+
+ALL_SPLITS = [SplitName.TRAIN, SplitName.VAL, SplitName.TEST]
+
+
+def test_check_dataset_default_requires_sample_subset_and_all_splits():
+    _make_dataset_for_check(ALL_SPLITS, tagged_as_sample=True).check_dataset()
+    with pytest.raises(ValueError, match="does not include a sample dataset"):
+        _make_dataset_for_check(ALL_SPLITS, tagged_as_sample=False).check_dataset()
+    with pytest.raises(ValueError, match="Expected all splits"):
+        _make_dataset_for_check([SplitName.TRAIN, SplitName.VAL], tagged_as_sample=True).check_dataset()
+    # Unchanged behavior: 'check_sample' follows 'check_splits' when it is not given
+    _make_dataset_for_check([SplitName.TRAIN], tagged_as_sample=False).check_dataset(check_splits=False)
+
+
+def test_check_dataset_check_sample_false_checks_splits_without_sample_subset():
+    dataset = _make_dataset_for_check(ALL_SPLITS, tagged_as_sample=False)
+    dataset.check_dataset(check_splits=True, check_sample=False)
+    with pytest.raises(ValueError, match="Expected all splits"):
+        _make_dataset_for_check([SplitName.TRAIN, SplitName.VAL], tagged_as_sample=False).check_dataset(
+            check_splits=True, check_sample=False
+        )
+
+
+def test_check_dataset_check_sample_true_requires_sample_subset_without_splits():
+    with pytest.raises(ValueError, match="does not include a sample dataset"):
+        _make_dataset_for_check([SplitName.TRAIN], tagged_as_sample=False).check_dataset(
+            check_splits=False, check_sample=True
+        )
+    _make_dataset_for_check([SplitName.TRAIN], tagged_as_sample=True).check_dataset(
+        check_splits=False, check_sample=True
+    )
