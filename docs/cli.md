@@ -230,8 +230,8 @@ hafnia recipe rm [OPTIONS]
 
 | Command | Description |
 |---|---|
-| `hafnia runc launch <task>` | Launch a task within the container image |
-| `hafnia runc build <recipe_url>` | Build a Docker image from a remote recipe |
+| `hafnia runc launch-local --dataset <name-or-path> <exec_cmd>` | Launch a job within the image built by `build-local` |
+| `hafnia runc build` | Build a Docker image with a given recipe |
 | `hafnia runc build-local <recipe>` | Build a Docker image from a local recipe path |
 
 ---
