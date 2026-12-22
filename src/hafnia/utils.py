@@ -345,6 +345,23 @@ def read_compressed_json(path: Path) -> Dict:
     return data
 
 
+def save_json(path: Path, data: Any, indent: Optional[int] = 2) -> Path:
+    """Writes `data` as one UTF-8 JSON document (indented by default). Creates missing parent folders."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", encoding="utf-8", newline="\n") as file:
+        file.write(json.dumps(data, indent=indent, ensure_ascii=False))
+    return path
+
+
+def save_jsonl(path: Path, records: Iterable[Any]) -> Path:
+    """Writes one compact JSON object per line (JSON Lines). Creates missing parent folders."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", encoding="utf-8", newline="\n") as file:
+        for record in records:
+            file.write(json.dumps(record, ensure_ascii=False) + "\n")
+    return path
+
+
 def is_image_file(file_path: Path) -> bool:
     image_extensions = (".jpg", ".jpeg", ".png", ".bmp", ".tiff", ".tif", ".gif")
     return file_path.suffix.lower() in image_extensions

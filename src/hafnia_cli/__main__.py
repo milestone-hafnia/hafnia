@@ -19,7 +19,12 @@ from hafnia_cli.config import Config, ConfigSchema
 @click.pass_context
 def main(ctx: click.Context) -> None:
     """Hafnia CLI."""
-    ctx.obj = Config()
+    if ctx.invoked_subcommand == "experiment":
+        # Config() can log warnings (e.g. a missing API key prefix); stdout is reserved for the experiment commands' output.
+        with experiment_cmds.logging_to_stderr():
+            ctx.obj = Config()
+    else:
+        ctx.obj = Config()
     ctx.max_content_width = 120
 
 

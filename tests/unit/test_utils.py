@@ -10,6 +10,8 @@ from hafnia.utils import (
     FILENAME_HAFNIAIGNORE,
     archive_dir,
     create_trainer_package_zip_file,
+    save_json,
+    save_jsonl,
 )
 
 
@@ -182,3 +184,15 @@ def test_archive_dir_deprecated(tmp_path: Path) -> None:
     """'archive_dir' is deprecated and points users to 'create_trainer_package_zip_file'."""
     with pytest.raises(RuntimeError, match="create_trainer_package_zip_file"):
         archive_dir(tmp_path)
+
+
+def test_save_json_is_indented_utf8_and_creates_parents(tmp_path: Path) -> None:
+    path = save_json(tmp_path / "a" / "b" / "data.json", {"name": "é", "n": 1})
+    text = path.read_text(encoding="utf-8")
+    assert text == '{\n  "name": "é",\n  "n": 1\n}'
+
+
+def test_save_jsonl_writes_one_compact_object_per_line(tmp_path: Path) -> None:
+    path = save_jsonl(tmp_path / "x" / "data.jsonl", [{"a": 1}, {"b": "é"}])
+    assert path.read_text(encoding="utf-8") == '{"a": 1}\n{"b": "é"}\n'
+    assert save_jsonl(tmp_path / "empty.jsonl", []).read_text(encoding="utf-8") == ""
